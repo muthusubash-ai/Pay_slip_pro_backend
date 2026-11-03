@@ -22,6 +22,7 @@ class CompanyUpdateSerializer(serializers.ModelSerializer):
             "allowed_radius_meters",
             "weekly_off_days",
             "permission_days_per_month",
+            "weekoff_days_per_month",
             "office_timing",
             "office_start_time",
             "office_end_time",
@@ -64,6 +65,13 @@ class CompanyUpdateSerializer(serializers.ModelSerializer):
             return 3
         if not isinstance(value, int) or value < 0 or value > 31:
             raise serializers.ValidationError("permission_days_per_month must be an integer between 0 and 31.")
+        return value
+
+    def validate_weekoff_days_per_month(self, value):
+        if value is None:
+            return 1
+        if not isinstance(value, int) or value < 0 or value > 31:
+            raise serializers.ValidationError("weekoff_days_per_month must be an integer between 0 and 31.")
         return value
 
     def validate_pay_day(self, value):
@@ -138,6 +146,7 @@ class CompanyResponseSerializer(serializers.ModelSerializer):
             "allowed_radius_meters",
             "weekly_off_days",
             "permission_days_per_month",
+            "weekoff_days_per_month",
             "office_timing",
             "office_start_time",
             "office_end_time",

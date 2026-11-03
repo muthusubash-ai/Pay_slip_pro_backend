@@ -12,21 +12,35 @@ from app.models.user import User
 logger = logging.getLogger(__name__)
 
 
-# The company-provided monthly Weekoff is a single shared pool worth 2 half-day units.
+# The company-provided monthly Weekoff is a single shared pool.
+# Each full weekoff day is worth 2 half-day units (default is 1 day = 2 units, customizable via Company.weekoff_days_per_month).
 # A full-day leave costs 2 units (all-or-nothing - no partial credit); a half-day leave
 # costs 1 unit. Whichever leaves come first chronologically draw from the pool first.
 WEEKOFF_POOL_UNITS_PER_MONTH = 2
 
 
+def get_weekoff_allowance(user: User) -> int:
+    """Company's configured paid weekoff days per month (0 deduction up to this count)."""
+    company = getattr(user, "company", None)
+    if not company or getattr(company, "weekoff_days_per_month", None) is None:
+        return 1
+    return company.weekoff_days_per_month
+
+
+def get_weekoff_pool_units(user: User) -> int:
+    """Total half-day units for the company's monthly weekoff pool (1 day = 2 units)."""
+    return get_weekoff_allowance(user) * 2
+
+
 def allocate_weekoff_pool(
-    full_day_dates: set[date], half_day_dates: set[date]
+    full_day_dates: set[date], half_day_dates: set[date], pool_units: int = None
 ) -> tuple[dict[date, str], dict[date, str]]:
     """Allocate the shared monthly Weekoff pool across full-day and half-day leave dates,
     in chronological order. Returns (leave_status_by_date, half_day_status_by_date)."""
     combined = sorted(
         [(d, "full") for d in full_day_dates] + [(d, "half") for d in half_day_dates]
     )
-    remaining = WEEKOFF_POOL_UNITS_PER_MONTH
+    remaining = pool_units if pool_units is not None else WEEKOFF_POOL_UNITS_PER_MONTH
     leave_status_by_date: dict[date, str] = {}
     half_day_status_by_date: dict[date, str] = {}
     for d, kind in combined:
@@ -149,7 +163,7 @@ def bulk_mark_leaves(
         full_day_dates = {d for d in set(leave_dates) if d.weekday() not in weekly_off_weekdays}
         half_day_dates_filtered = {d for d in set(half_day_dates or []) if d.weekday() not in weekly_off_weekdays}
         leave_status_by_date, half_day_status_by_date = allocate_weekoff_pool(
-            full_day_dates, half_day_dates_filtered
+            full_day_dates, half_day_dates_filtered, pool_units=get_weekoff_pool_units(user)
         )
 
         records = []
@@ -268,7 +282,8 @@ def get_monthly_attendance(
         else 0
         for att in saved_records.values()
     )
-    remaining_units = max(0, WEEKOFF_POOL_UNITS_PER_MONTH - consumed_units)
+    weekoff_pool_units = get_weekoff_pool_units(user)
+    remaining_units = max(0, weekoff_pool_units - consumed_units)
 
     results = []
     from datetime import datetime

@@ -31,6 +31,10 @@ class Company(TimestampModel):
     # Permission requests allowed per month with 0 salary deduction. Any permission beyond
     # this count in the same month deducts 1 full day each.
     permission_days_per_month = models.IntegerField(default=3)
+    # Flexible monthly paid weekoff days allowed per month with 0 salary deduction.
+    # Each full weekoff day is worth 2 half-day units in the shared monthly pool.
+    # Default is 1 day (2 half-day units), fully customizable per-company by HR (e.g. 1, 2, or more days).
+    weekoff_days_per_month = models.IntegerField(default=1)
     # Office work timings and check-in/out schedules
     office_timing = models.CharField(max_length=100, default="09:30 AM - 06:00 PM", null=True, blank=True)
     office_start_time = models.CharField(max_length=20, default="09:30", null=True, blank=True)

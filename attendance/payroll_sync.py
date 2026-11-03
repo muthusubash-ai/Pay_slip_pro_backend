@@ -15,6 +15,11 @@ def get_monthly_payroll_summary(employee, year: int, month: int):
     start_date = date(year, month, 1)
     end_date = date(year, month, num_days)
 
+    payroll_emp = getattr(employee, 'payroll_employee', None)
+    company_user = getattr(payroll_emp, 'user', None) if payroll_emp else None
+    company = getattr(company_user, 'company', None) if company_user else None
+    weekly_off_days = set(company.weekly_off_days if (company and company.weekly_off_days is not None) else [6])
+
     from .models import LeaveRequest
     from datetime import timedelta
     approved_leaves = {}
@@ -101,7 +106,7 @@ def get_monthly_payroll_summary(employee, year: int, month: int):
             # Do not mark future dates as ABSENT or WEEKEND
             today = date.today()
             if curr_date <= today:
-                is_weekend = curr_date.weekday() == 6 # Sunday only
+                is_weekend = curr_date.weekday() in weekly_off_days
 
                 day_wise_audit.append({
                     "date": curr_date.strftime("%Y-%m-%d"),

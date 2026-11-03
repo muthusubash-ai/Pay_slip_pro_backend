@@ -94,6 +94,8 @@ def company_data(payroll=None, company=None):
         'office_timing': company.office_timing if (company and company.office_timing) else '09:30 AM - 06:00 PM',
         'office_start_time': company.office_start_time if (company and company.office_start_time) else '09:30',
         'office_end_time': company.office_end_time if (company and company.office_end_time) else '18:00',
+        'weekly_off_days': company.weekly_off_days if (company and company.weekly_off_days is not None) else [6],
+        'weekoff_days_per_month': getattr(company, 'weekoff_days_per_month', 1) if company else 1,
     }
 
 
@@ -643,11 +645,13 @@ class MarkAttendanceView(EmployeeView):
                         kind = 'PUNCH_OUT'
             else:
                 try:
+                    weekly_off_days = company.weekly_off_days if (company and company.weekly_off_days is not None) else [6]
+                    is_week_off = today.weekday() in weekly_off_days
                     record = Attendance.objects.create(
                         employee=employee,
                         date=today,
                         check_in=now.time(),
-                        status=evaluate_attendance_status(now.time(), leave, today.weekday() == 6, cutoff_time=cutoff),
+                        status=evaluate_attendance_status(now.time(), leave, is_weekend=is_week_off, cutoff_time=cutoff),
                         punch_latitude=lat,
                         punch_longitude=lng,
                         distance_meters=distance
@@ -880,12 +884,13 @@ class LeaveActionView(OwnerView):
                 from app.models.salary_slip import SalarySlip
                 from app.services.attendance_service import (
                     get_leave_count, get_half_day_count, get_permission_count, calculate_leave_deduction,
-                    get_weekly_off_weekdays, get_permission_allowance, WEEKOFF_POOL_UNITS_PER_MONTH,
+                    get_weekly_off_weekdays, get_permission_allowance, get_weekoff_pool_units,
                 )
 
                 payroll_emp = getattr(leave.employee, 'payroll_employee', None)
                 weekly_off_weekdays = get_weekly_off_weekdays(payroll_emp.user) if payroll_emp else set()
                 permission_allowance = get_permission_allowance(payroll_emp.user) if payroll_emp else 3
+                weekoff_pool_units = get_weekoff_pool_units(payroll_emp.user) if payroll_emp else 2
                 curr_date = leave.start_date
                 affected_months = set()
 
@@ -900,7 +905,8 @@ class LeaveActionView(OwnerView):
 
                     # Attendance Status Hierarchy:
                     # Present -> Leave -> Half Day -> Permission -> Weekoff -> Weekoff Half
-                    # Rule: the monthly Weekoff is a single shared pool worth 2 half-day units.
+                    # Rule: the monthly Weekoff is a shared pool (default 2 half-day units = 1 day,
+                    # or customized by HR via Company.weekoff_days_per_month e.g. 2 days = 4 units).
                     # A full-day leave costs 2 units, a half-day leave costs 1 unit - whichever
                     # comes first chronologically draws from the pool first, no partial credit.
                     # The company's configured weekly off day (e.g. every Sunday) always wins and
@@ -923,7 +929,7 @@ class LeaveActionView(OwnerView):
                             ).count()
                             remaining_units = max(
                                 0,
-                                WEEKOFF_POOL_UNITS_PER_MONTH - (existing_weekoff * 2 + existing_weekoff_half)
+                                weekoff_pool_units - (existing_weekoff * 2 + existing_weekoff_half)
                             )
                         else:
                             remaining_units = 0
