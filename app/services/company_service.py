@@ -27,6 +27,9 @@ def update_company(db, user: User, data) -> Company:
 
     for key, value in update_data.items():
         if value is not None:
+            # Avoid clearing existing smtp_password when blank is passed in update form
+            if key == "smtp_password" and not str(value).strip():
+                continue
             setattr(company, key, value)
             
     company.save()

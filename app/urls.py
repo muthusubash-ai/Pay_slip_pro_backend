@@ -35,6 +35,7 @@ urlpatterns = [
     # Custom Company Routes
     path("api/v1/company/", views.CompanyViews.company_detail, name="company_detail"),
     path("api/v1/company/logo", views.CompanyViews.company_logo, name="company_logo"),
+    path("api/v1/company/smtp/test", views.CompanyViews.test_smtp, name="company_smtp_test"),
     
     # Custom Employee Routes
     path("api/v1/banks/ifsc", views.ifsc_lookup, name="ifsc_lookup"),

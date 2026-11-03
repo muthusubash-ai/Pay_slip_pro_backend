@@ -607,6 +607,57 @@ class CompanyViews:
                 company.save()
             return Response(CompanyResponseSerializer(company).data)
 
+    @staticmethod
+    @api_view(["POST"])
+    @permission_classes([IsAuthenticated])
+    def test_smtp(request):
+        require_minimum_plan(request.user, PLAN_PROFESSIONAL, "Custom outgoing email delivery")
+        effective_user = resolve_target_user(request)
+        company = company_service.get_company(None, effective_user)
+        if not company:
+            from app.models.company import Company
+            company = Company.objects.create(user=effective_user, company_name="My Company")
+
+        data = request.data or {}
+        host = data.get("smtp_host") or getattr(company, "smtp_host", "smtp.gmail.com")
+        port = data.get("smtp_port") or getattr(company, "smtp_port", 587)
+        user = data.get("smtp_user") or getattr(company, "smtp_user", "")
+        password = data.get("smtp_password") or getattr(company, "smtp_password", "")
+        from_name = data.get("smtp_from_name") or getattr(company, "smtp_from_name", "") or company.company_name
+        use_tls = data.get("smtp_use_tls", getattr(company, "smtp_use_tls", True))
+        use_ssl = data.get("smtp_use_ssl", getattr(company, "smtp_use_ssl", False))
+        test_email = data.get("test_email") or getattr(effective_user, "effective_notification_email", None) or effective_user.email
+
+        if not host or not user or not password:
+            return Response(
+                {"success": False, "message": "Host, username/email, and password are required to test SMTP."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        from app.services.email_service import test_smtp_connection
+        success, message = test_smtp_connection(
+            host=str(host).strip(),
+            port=int(port),
+            user=str(user).strip(),
+            password=str(password).strip(),
+            use_tls=bool(use_tls),
+            use_ssl=bool(use_ssl),
+            from_name=str(from_name).strip(),
+            to_email=str(test_email).strip(),
+            company_name=company.company_name,
+        )
+
+        if success:
+            from django.utils import timezone
+            company.smtp_verified = True
+            company.smtp_last_tested_at = timezone.now()
+            company.save(update_fields=["smtp_verified", "smtp_last_tested_at"])
+
+        return Response(
+            {"success": success, "message": message},
+            status=status.HTTP_200_OK if success else status.HTTP_400_BAD_REQUEST,
+        )
+
 
 # -------------------------------------------------------------
 # Employee Views
@@ -921,6 +972,7 @@ class SalarySlipViews:
             slip.year,
             pdf_bytes,
             company_name,
+            company=company,
         )
         if success:
             from django.utils import timezone

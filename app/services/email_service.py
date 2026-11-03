@@ -4,6 +4,7 @@ import ssl
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from typing import Any
 
 from django.conf import settings
 
@@ -11,35 +12,297 @@ from app.services.pdf_service import MONTH_NAMES
 
 logger = logging.getLogger(__name__)
 
+# Granular SMTP Categories
+CATEGORY_SALARY_SLIPS = "salary_slips"
+CATEGORY_ATTENDANCE = "attendance"
+CATEGORY_LEAVES = "leaves"
+CATEGORY_ONBOARDING = "onboarding"
+CATEGORY_SECURITY = "security"
+CATEGORY_SYSTEM = "system"
 
-def _send_email(to_email: str, subject: str, html_body: str) -> bool:
-    """Send a generic HTML email."""
-    if not settings.SMTP_USER or not settings.SMTP_PASSWORD:
-        logger.warning("SMTP not configured, skipping email to %s", to_email)
-        return False
 
-    msg = MIMEMultipart()
-    msg["From"] = f"{settings.APP_NAME} <{settings.SMTP_USER}>"
-    msg["To"] = to_email
-    msg["Subject"] = subject
-    msg.attach(MIMEText(html_body, "html"))
+def _resolve_company(company: Any = None, company_name: str = "", to_email: str = "") -> Any:
+    """Helper to locate the Company instance from available references."""
+    if company is not None:
+        return company
 
     try:
-        context = ssl.create_default_context()
-        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=30) as server:
+        from app.models.company import Company
+        if company_name:
+            comp = Company.objects.filter(company_name__iexact=company_name.strip()).first()
+            if comp:
+                return comp
+
+        if to_email and "@" in to_email:
+            from app.models.user import User
+            user = User.objects.filter(email__iexact=to_email.strip()).first()
+            if user and hasattr(user, "company") and user.company:
+                return user.company
+
+            from attendance.models import AttendanceEmployee
+            att_emp = AttendanceEmployee.objects.filter(email__iexact=to_email.strip()).first()
+            if att_emp and getattr(att_emp, "payroll_employee", None):
+                p_user = getattr(att_emp.payroll_employee, "user", None)
+                if p_user and hasattr(p_user, "company") and p_user.company:
+                    return p_user.company
+    except Exception:
+        pass
+
+    return None
+
+
+def _get_smtp_config(company: Any = None, category: str | None = None) -> dict:
+    """
+    Resolve outgoing SMTP parameters.
+    If company has custom SMTP enabled and the category is activated, returns custom credentials.
+    Otherwise returns default platform SMTP settings.
+    """
+    if company and getattr(company, "smtp_enabled", False):
+        smtp_user = getattr(company, "smtp_user", "") or ""
+        smtp_password = getattr(company, "smtp_password", "") or ""
+        smtp_host = getattr(company, "smtp_host", "") or "smtp.gmail.com"
+        smtp_port = getattr(company, "smtp_port", 587) or 587
+        smtp_use_tls = getattr(company, "smtp_use_tls", True)
+        smtp_use_ssl = getattr(company, "smtp_use_ssl", False)
+        from_name = getattr(company, "smtp_from_name", "") or getattr(company, "company_name", "") or settings.APP_NAME
+        categories = getattr(company, "smtp_categories", []) or []
+
+        # If categories list is empty (default all) OR specific category is selected:
+        category_allowed = not categories or not category or (category in categories)
+
+        if smtp_user and smtp_password and category_allowed:
+            reply_to = smtp_user
+            if hasattr(company, "user") and hasattr(company.user, "effective_notification_email"):
+                reply_to = company.user.effective_notification_email or smtp_user
+            return {
+                "host": smtp_host.strip(),
+                "port": int(smtp_port),
+                "user": smtp_user.strip(),
+                "password": smtp_password.strip(),
+                "use_tls": bool(smtp_use_tls),
+                "use_ssl": bool(smtp_use_ssl),
+                "from_name": from_name.strip(),
+                "reply_to": reply_to,
+                "is_custom": True,
+            }
+
+    # Platform default fallback
+    reply_to = None
+    if company and hasattr(company, "user") and hasattr(company.user, "effective_notification_email"):
+        reply_to = company.user.effective_notification_email
+
+    from_name = getattr(company, "company_name", "") if company else settings.APP_NAME
+    return {
+        "host": settings.SMTP_HOST,
+        "port": int(settings.SMTP_PORT),
+        "user": settings.SMTP_USER,
+        "password": settings.SMTP_PASSWORD,
+        "use_tls": True,
+        "use_ssl": False,
+        "from_name": from_name or settings.APP_NAME,
+        "reply_to": reply_to,
+        "is_custom": False,
+    }
+
+
+def _send_via_smtp_socket(cfg: dict, msg: MIMEMultipart, to_email: str) -> None:
+    """Low-level socket dispatch using TLS, SSL, or plain SMTP."""
+    context = ssl.create_default_context()
+    timeout = 25
+    if cfg["use_ssl"] or cfg["port"] == 465:
+        with smtplib.SMTP_SSL(cfg["host"], cfg["port"], context=context, timeout=timeout) as server:
+            server.login(cfg["user"], cfg["password"])
+            server.send_message(msg)
+    elif cfg["use_tls"] or cfg["port"] == 587:
+        with smtplib.SMTP(cfg["host"], cfg["port"], timeout=timeout) as server:
             server.ehlo()
             server.starttls(context=context)
             server.ehlo()
-            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.login(cfg["user"], cfg["password"])
             server.send_message(msg)
-        logger.info("Email sent to %s: %s", to_email, subject)
+    else:
+        with smtplib.SMTP(cfg["host"], cfg["port"], timeout=timeout) as server:
+            server.login(cfg["user"], cfg["password"])
+            server.send_message(msg)
+
+
+def _dispatch_email(
+    to_email: str,
+    subject: str,
+    html_body: str,
+    company: Any = None,
+    company_name: str = "",
+    category: str | None = None,
+    reply_to: str | None = None,
+    attachment_bytes: bytes | None = None,
+    attachment_filename: str | None = None,
+    attachment_subtype: str = "pdf",
+) -> bool:
+    """Core email dispatch engine with custom SMTP support and automatic platform fallback."""
+    if not to_email or "@" not in to_email:
+        logger.warning("Invalid destination email: %r", to_email)
+        return False
+
+    resolved_company = _resolve_company(company, company_name=company_name, to_email=to_email)
+    cfg = _get_smtp_config(resolved_company, category=category)
+
+    # Prepare MIME container
+    msg = MIMEMultipart()
+    sender_name = cfg["from_name"] or company_name or settings.APP_NAME
+    msg["From"] = f"{sender_name} <{cfg['user']}>"
+    msg["To"] = to_email
+    msg["Subject"] = subject
+    final_reply_to = reply_to or cfg.get("reply_to")
+    if final_reply_to:
+        msg["Reply-To"] = final_reply_to
+
+    msg.attach(MIMEText(html_body, "html"))
+
+    if attachment_bytes and attachment_filename:
+        part = MIMEApplication(attachment_bytes, _subtype=attachment_subtype)
+        part.add_header("Content-Disposition", "attachment", filename=attachment_filename)
+        msg.attach(part)
+
+    # 1. Attempt Custom Company SMTP
+    if cfg["is_custom"]:
+        try:
+            _send_via_smtp_socket(cfg, msg, to_email)
+            logger.info("Email sent to %s via custom company SMTP (%s) [%s]", to_email, cfg["user"], category or "general")
+            return True
+        except Exception as custom_err:
+            logger.warning(
+                "Custom SMTP (%s) failed for company %s on category %s: %s. Falling back to default platform SMTP.",
+                cfg["user"],
+                getattr(resolved_company, "company_name", "Unknown"),
+                category or "general",
+                custom_err,
+            )
+            # Fallback to Platform Default
+            fallback_cfg = {
+                "host": settings.SMTP_HOST,
+                "port": int(settings.SMTP_PORT),
+                "user": settings.SMTP_USER,
+                "password": settings.SMTP_PASSWORD,
+                "use_tls": True,
+                "use_ssl": False,
+                "from_name": sender_name,
+                "reply_to": final_reply_to,
+                "is_custom": False,
+            }
+            del msg["From"]
+            msg["From"] = f"{sender_name} <{fallback_cfg['user']}>"
+            cfg = fallback_cfg
+
+    # 2. Platform Default SMTP (or Fallback)
+    if not cfg["user"] or not cfg["password"]:
+        logger.warning("Default platform SMTP not configured. Skipping email to %s", to_email)
+        return False
+
+    try:
+        _send_via_smtp_socket(cfg, msg, to_email)
+        logger.info("Email sent to %s via default SMTP: %s", to_email, subject)
         return True
     except smtplib.SMTPAuthenticationError:
-        logger.error("SMTP authentication failed.")
+        logger.error("Default platform SMTP authentication failed.")
         return False
     except Exception:
         logger.exception("Error sending email to %s", to_email)
         return False
+
+
+def _send_email(
+    to_email: str,
+    subject: str,
+    html_body: str,
+    company: Any = None,
+    company_name: str = "",
+    category: str | None = None,
+    reply_to: str | None = None,
+) -> bool:
+    """Send an HTML email with company/category resolution."""
+    return _dispatch_email(
+        to_email=to_email,
+        subject=subject,
+        html_body=html_body,
+        company=company,
+        company_name=company_name,
+        category=category,
+        reply_to=reply_to,
+    )
+
+
+def test_smtp_connection(
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    use_tls: bool = True,
+    use_ssl: bool = False,
+    from_name: str = "",
+    to_email: str = "",
+    company_name: str = "",
+) -> tuple[bool, str]:
+    """Test custom SMTP credentials and send a test verification email."""
+    if not host or not user or not password:
+        return False, "Host, email/username, and password are required."
+
+    target_email = to_email.strip() if to_email else user.strip()
+    if "@" not in target_email:
+        return False, f"Invalid test recipient email address: '{target_email}'."
+
+    display_from = from_name.strip() or company_name.strip() or "PaySlipPro"
+    msg = MIMEMultipart()
+    msg["From"] = f"{display_from} <{user.strip()}>"
+    msg["To"] = target_email
+    msg["Subject"] = f"✓ [Test] SMTP Connection Verified - {display_from}"
+    msg["Reply-To"] = user.strip()
+
+    test_body = f"""<!DOCTYPE html>
+<html>
+<body style="font-family: Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px; color: #1e293b;">
+  <div style="max-width: 520px; margin: 0 auto; background: #ffffff; border-radius: 14px; border: 1px solid #e2e8f0; overflow: hidden; box-shadow: 0 4px 14px rgba(0,0,0,0.06);">
+    <div style="background: linear-gradient(135deg, #10b981 0%, #059669 100%); color: #ffffff; padding: 24px 20px; text-align: center;">
+      <h2 style="margin: 0; font-size: 20px;">✓ SMTP Connection Verified!</h2>
+      <p style="margin: 6px 0 0; opacity: 0.95; font-size: 13px;">PaySlipPro Custom Email Delivery</p>
+    </div>
+    <div style="padding: 24px 20px; font-size: 14px; line-height: 1.6;">
+      <p>Hello,</p>
+      <p>This is a test notification confirming that your outgoing email server (<strong>{user}</strong> via <strong>{host}:{port}</strong>) is connected successfully to PaySlipPro for <strong>{company_name or 'your company'}</strong>.</p>
+      <div style="background: #f1f5f9; border: 1px solid #e2e8f0; padding: 14px 16px; border-radius: 10px; font-size: 13px; color: #334155; margin: 16px 0;">
+        <strong>Host:</strong> {host}:{port}<br>
+        <strong>Sender Email:</strong> {user}<br>
+        <strong>Security:</strong> {'SSL (Port 465)' if use_ssl else ('TLS / STARTTLS (Port 587)' if use_tls else 'Plain')}<br>
+        <strong>Status:</strong> <span style="color: #059669; font-weight: bold;">Connected &amp; Verified</span>
+      </div>
+      <p style="color: #64748b; font-size: 12px; margin-bottom: 0;">You can now activate and save your preferred email categories in Company Settings.</p>
+    </div>
+  </div>
+</body>
+</html>"""
+    msg.attach(MIMEText(test_body, "html"))
+
+    cfg = {
+        "host": host.strip(),
+        "port": int(port),
+        "user": user.strip(),
+        "password": password.strip(),
+        "use_tls": bool(use_tls),
+        "use_ssl": bool(use_ssl),
+    }
+
+    try:
+        _send_via_smtp_socket(cfg, msg, target_email)
+        return True, f"Verification email sent successfully to {target_email}!"
+    except smtplib.SMTPAuthenticationError:
+        return False, (
+            f"Authentication failed for '{user}'. "
+            "If using Gmail, 2-Step Verification must be enabled, and you must use a 16-character 'App Password' "
+            "(Google Account > Security > 2-Step Verification > App Passwords), NOT your normal account password."
+        )
+    except (smtplib.SMTPConnectError, TimeoutError, ConnectionRefusedError) as conn_err:
+        return False, f"Could not connect to {host}:{port}: {conn_err}. Please verify the host name and port."
+    except Exception as ex:
+        return False, f"SMTP error: {str(ex)}"
 
 
 def send_password_reset_email(to_email: str, reset_code: str) -> bool:
@@ -62,7 +325,7 @@ def send_password_reset_email(to_email: str, reset_code: str) -> bool:
         </p>
     </div>
     """
-    return _send_email(to_email, "Password Reset Code", html_body)
+    return _send_email(to_email, "Password Reset Code", html_body, category=CATEGORY_SECURITY)
 
 
 def send_salary_slip_email(
@@ -72,6 +335,7 @@ def send_salary_slip_email(
     year: int,
     pdf_bytes: bytes,
     company_name: str = "",
+    company: Any = None,
 ) -> bool:
     """Send salary slip PDF to employee via email.
 
@@ -82,28 +346,17 @@ def send_salary_slip_email(
         year: Salary slip year.
         pdf_bytes: Generated PDF content.
         company_name: Company name for the email body.
+        company: Optional Company model instance.
 
     Returns:
         True if email sent successfully, False otherwise.
     """
-    # Validate SMTP configuration
-    if not settings.SMTP_USER or not settings.SMTP_PASSWORD:
-        logger.warning("SMTP not configured, skipping email to %s", to_email)
-        return False
-
-    # Validate email address format
     if not to_email or "@" not in to_email:
         logger.warning("Invalid email address: %s", to_email)
         return False
 
     month_name = MONTH_NAMES[month] if 1 <= month <= 12 else str(month)
-    sender_name = company_name or settings.APP_NAME
-
-    # Build the email message
-    msg = MIMEMultipart()
-    msg["From"] = f"{sender_name} <{settings.SMTP_USER}>"
-    msg["To"] = to_email
-    msg["Subject"] = f"Salary Slip - {month_name} {year}"
+    sender_name = company_name or getattr(company, "company_name", "") or settings.APP_NAME
 
     # Professional HTML email body
     html_body = f"""
@@ -123,40 +376,21 @@ def send_salary_slip_email(
         </p>
     </div>
     """
-    msg.attach(MIMEText(html_body, "html"))
 
-    # Attach the PDF with proper naming
     emp_name_clean = employee_name.replace(" ", "_")
     pdf_filename = f"{emp_name_clean}_SalarySlip_{month_name}{year}.pdf"
-    attachment = MIMEApplication(pdf_bytes, _subtype="pdf")
-    attachment.add_header(
-        "Content-Disposition", "attachment", filename=pdf_filename
-    )
-    msg.attach(attachment)
 
-    # Send the email via SMTP
-    try:
-        context = ssl.create_default_context()
-        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=30) as server:
-            server.ehlo()
-            server.starttls(context=context)
-            server.ehlo()
-            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
-            server.send_message(msg)
-        logger.info("Salary slip email sent to %s for %s %s", to_email, month_name, year)
-        return True
-    except smtplib.SMTPAuthenticationError:
-        logger.error("SMTP authentication failed. Check SMTP_USER and SMTP_PASSWORD.")
-        return False
-    except smtplib.SMTPRecipientsRefused:
-        logger.error("Recipient refused: %s", to_email)
-        return False
-    except smtplib.SMTPException:
-        logger.exception("SMTP error sending email to %s", to_email)
-        return False
-    except Exception:
-        logger.exception("Unexpected error sending email to %s", to_email)
-        return False
+    return _dispatch_email(
+        to_email=to_email,
+        subject=f"Salary Slip - {month_name} {year}",
+        html_body=html_body,
+        company=company,
+        company_name=company_name,
+        category=CATEGORY_SALARY_SLIPS,
+        attachment_bytes=pdf_bytes,
+        attachment_filename=pdf_filename,
+        attachment_subtype="pdf",
+    )
 
 
 def send_employee_registration_invitation_email(
@@ -253,7 +487,7 @@ def send_employee_registration_invitation_email(
     </body>
     </html>
     """
-    return _send_email(to_email, subject, html_body)
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_ONBOARDING)
 
 
 def send_leave_request_notification_email(
@@ -471,7 +705,7 @@ def send_leave_request_notification_email(
   </table>
 </body>
 </html>"""
-    return _send_email(to_email, subject, html_body)
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_LEAVES)
 
 
 def send_leave_decision_email(
@@ -533,7 +767,7 @@ def send_leave_decision_email(
   </div>
 </body>
 </html>"""
-    return _send_email(to_email, subject, html_body)
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_LEAVES)
 
 
 def send_missed_checkout_email(
@@ -575,7 +809,7 @@ def send_missed_checkout_email(
   </div>
 </body>
 </html>"""
-    return _send_email(to_email, subject, html_body)
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_ATTENDANCE)
 
 
 def send_missed_checkout_reminder_email(
@@ -614,7 +848,7 @@ def send_missed_checkout_reminder_email(
   </div>
 </body>
 </html>"""
-    return _send_email(to_email, subject, html_body)
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_ATTENDANCE)
 
 
 _PLAN_EXPIRY_COPY = {
@@ -662,7 +896,7 @@ def send_plan_expiry_notice_email(
   </div>
 </body>
 </html>"""
-    return _send_email(to_email, subject, html_body)
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_SYSTEM)
 
 
 def send_slip_generation_summary_email(
@@ -698,7 +932,7 @@ def send_slip_generation_summary_email(
   </div>
 </body>
 </html>"""
-    return _send_email(to_email, subject, html_body)
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_SALARY_SLIPS)
 
 
 def send_slip_generated_email(
@@ -735,7 +969,7 @@ def send_slip_generated_email(
   </div>
 </body>
 </html>"""
-    return _send_email(to_email, subject, html_body)
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_SALARY_SLIPS)
 
 
 def send_slip_emailed_notice_email(
@@ -773,7 +1007,7 @@ def send_slip_emailed_notice_email(
   </div>
 </body>
 </html>"""
-    return _send_email(to_email, subject, html_body)
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_SALARY_SLIPS)
 
 
 def send_employee_added_notice_email(
@@ -812,4 +1046,4 @@ def send_employee_added_notice_email(
   </div>
 </body>
 </html>"""
-    return _send_email(to_email, subject, html_body)
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_ONBOARDING)

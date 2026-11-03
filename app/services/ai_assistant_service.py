@@ -442,6 +442,19 @@ def _fallback_answer(user: User, message: str) -> str:
             "• **Storage:** Your preferred language is saved in `localStorage.app_language` and applies automatically."
         )
 
+    # Google App Password & Custom SMTP White-labeling
+    if any(k in msg for k in ["app password", "google password", "smtp password", "gmail app", "white-label", "custom email"]):
+        return (
+            "🔐 **How to Generate a Google App Password for Custom Email Delivery:**\n\n"
+            "1. **Open Google Security:** Visit https://myaccount.google.com/security in your browser.\n"
+            "2. **Turn on 2-Step Verification:** Ensure 2-Step Verification is active under *How you sign in to Google*.\n"
+            "3. **App Passwords Page:** Search for **'App passwords'** in the top search bar (or visit https://myaccount.google.com/apppasswords).\n"
+            "4. **Create Password:** Enter an app name (e.g. **PaySlipPro**) and click **Create**.\n"
+            "5. **Copy 16-Letter Code:** Google will display a 16-character code (e.g. `abcd efgh ijkl mnop`). Copy it without spaces.\n"
+            "6. **Save in PaySlipPro:** In **Company Settings → Custom Email Delivery**, enter your Gmail address as Sender, Port **587 (TLS)**, and paste the 16-letter code into **SMTP Password**.\n"
+            "7. **Test & Save:** Click **Test SMTP Connection** to verify delivery before saving."
+        )
+
     # Notification & Email Settings
     if any(k in msg for k in ["notification", "email setting", "smtp", "mail"]):
         return (

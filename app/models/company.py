@@ -40,6 +40,27 @@ class Company(TimestampModel):
     # office timing above for that employee's attendance late-cutoff/checkout.
     enable_employee_shift_timing = models.BooleanField(default=False)
 
+    # -------------------------------------------------------------
+    # Custom Outgoing SMTP & Email Delivery Settings (White-labeling)
+    # -------------------------------------------------------------
+    smtp_enabled = models.BooleanField(default=False)
+    smtp_host = models.CharField(max_length=255, default="smtp.gmail.com", null=True, blank=True)
+    smtp_port = models.IntegerField(default=587, null=True, blank=True)
+    smtp_user = models.CharField(max_length=255, null=True, blank=True)
+    smtp_password = models.CharField(max_length=255, null=True, blank=True)
+    smtp_from_name = models.CharField(max_length=255, null=True, blank=True)
+    smtp_use_tls = models.BooleanField(default=True)
+    smtp_use_ssl = models.BooleanField(default=False)
+    # Granular email category toggles:
+    # ["salary_slips", "attendance", "leaves", "onboarding", "security", "system"]
+    smtp_categories = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="Categories of emails to dispatch via this custom SMTP instead of platform default."
+    )
+    smtp_verified = models.BooleanField(default=False)
+    smtp_last_tested_at = models.DateTimeField(null=True, blank=True)
+
     class Meta:
         db_table = "companies"
 
