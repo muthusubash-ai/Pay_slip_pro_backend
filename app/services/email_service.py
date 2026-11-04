@@ -502,6 +502,8 @@ def send_leave_request_notification_email(
     request_id: int,
     company_name: str = "",
     base_api_url: str = "http://localhost:8000",
+    from_time: str = "",
+    to_time: str = "",
 ) -> bool:
     """Send leave request approval email notification to MD/Admin."""
     if not to_email or "@" not in to_email:
@@ -521,7 +523,10 @@ def send_leave_request_notification_email(
     # Format duration and request badge colors
     req_upper = request_type.upper()
     if req_upper == 'PERMISSION':
-        duration_str = f"{duration_hours or 2} Hours"
+        if from_time and to_time:
+            duration_str = f"{from_time} – {to_time} ({duration_hours or 2} Hours)"
+        else:
+            duration_str = f"{duration_hours or 2} Hours"
         badge_bg = '#3b1d54'
         badge_color = '#d8b4fe'
         badge_border = '#7e22ce'

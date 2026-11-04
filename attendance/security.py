@@ -261,7 +261,7 @@ def encode_photo(upload):
             img.verify()
             upload.seek(0)
             img = ImageOps.exif_transpose(Image.open(upload)).convert('RGB')
-            img.thumbnail((1280, 1280))
+            img.thumbnail((640, 640))
             img.load()
     except (OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
         raise ValidationError('Invalid JPEG or PNG photo.') from exc
@@ -273,10 +273,11 @@ def encode_photo(upload):
         logging.getLogger(__name__).exception("Secure face verification dependency error: %s", exc)
         raise BiometricUnavailable() from exc
     array = np.array(img)
-    locations = face_recognition.face_locations(array, number_of_times_to_upsample=1, model='hog')
+    # Fast path: close-up webcam selfies are centered and large (upsample=0 takes < 30ms)
+    locations = face_recognition.face_locations(array, number_of_times_to_upsample=0, model='hog')
     if len(locations) == 0:
-        # Retry with upsampling to catch smaller or distant webcam faces
-        locations = face_recognition.face_locations(array, number_of_times_to_upsample=2, model='hog')
+        # Fallback to upsampling=1 only if face was not found at standard scale
+        locations = face_recognition.face_locations(array, number_of_times_to_upsample=1, model='hog')
     if len(locations) == 0:
         # Fallback to OpenCV CascadeClassifier if available
         try:

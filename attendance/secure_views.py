@@ -409,7 +409,10 @@ class EmployeeRegisterView(PublicView):
             ).first()
 
         if not payroll:
-            raise PermissionDenied('A valid admin invitation is required. Ask your company administrator to send a new invitation.')
+            raise ValidationError(
+                f'No active employee found for ID "{emp_id}" or Email "{email}". '
+                f'Please ensure your Employee ID and Email match your HR record in Pay Slip Pro.'
+            )
 
         def find_existing_employee():
             found = Employee.objects.filter(payroll_employee=payroll).first()
@@ -600,12 +603,17 @@ class MarkAttendanceView(EmployeeView):
                 if record.check_out:
                     raise ValidationError('Attendance for today is already complete.')
 
+                delay_minutes = 0
                 if record.permission_out and not record.permission_in:
                     # This is the "I'm back" punch after a permission step-out, not a
                     # checkout - the day's record stays open for the real checkout later.
                     record.permission_in = now.time()
                     record.save(update_fields=['permission_in', 'updated_at'])
                     kind = 'PERMISSION_IN'
+                    if leave and leave.request_type == 'PERMISSION' and leave.to_time:
+                        if now.time() > leave.to_time:
+                            sec_diff = (datetime.combine(today, now.time()) - datetime.combine(today, leave.to_time)).total_seconds()
+                            delay_minutes = max(0, int(sec_diff // 60))
                 else:
                     is_early = False
                     if is_night_shift:
@@ -665,15 +673,17 @@ class MarkAttendanceView(EmployeeView):
                     if not record:
                         raise
                     raise ValidationError('Attendance for today is already recorded. Please retry.')
+        perm_in_msg = f'Welcome back! Return recorded ({delay_minutes} mins delay).' if (kind == 'PERMISSION_IN' and locals().get('delay_minutes', 0) > 5) else 'Welcome back! Permission break ended.'
         kind_messages = {
             'CHECK_IN': 'Checked in successfully.',
             'PUNCH_OUT': 'Checked out successfully.',
             'PERMISSION_OUT': 'Permission step-out recorded. Punch in when you return.',
-            'PERMISSION_IN': 'Welcome back! Permission break ended.',
+            'PERMISSION_IN': perm_in_msg,
         }
         response = Response({'message': kind_messages.get(kind, 'Attendance recorded.'), 'type': kind, 'status': record.status, 'employee_name': payroll.full_name,
                          'emp_id': employee.emp_id, 'check_in': format_punch_time(record.check_in), 'check_out': format_punch_time(record.check_out),
                          'permission_out': format_punch_time(record.permission_out), 'permission_in': format_punch_time(record.permission_in),
+                         'delay_minutes': locals().get('delay_minutes', 0) if kind == 'PERMISSION_IN' else 0,
                          'distance': f'{distance:.1f}m'}, status=201)
         return extend_session(request, response, getattr(request, 'auth', None))
 
@@ -725,6 +735,10 @@ def leave_data(leave):
         'start_date': str(leave.start_date),
         'end_date': str(leave.end_date),
         'duration_hours': leave.duration_hours,
+        'from_time': leave.from_time.strftime("%I:%M %p") if getattr(leave, 'from_time', None) else None,
+        'to_time': leave.to_time.strftime("%I:%M %p") if getattr(leave, 'to_time', None) else None,
+        'from_time_raw': leave.from_time.strftime("%H:%M") if getattr(leave, 'from_time', None) else None,
+        'to_time_raw': leave.to_time.strftime("%H:%M") if getattr(leave, 'to_time', None) else None,
         'reason': leave.reason,
         'status': leave.status,
         'admin_remarks': leave.admin_remarks or '',
@@ -735,6 +749,11 @@ def leave_data(leave):
 class SubmitLeaveRequestView(EmployeeView):
     def post(self, request):
         kind = request.data.get('request_type', '')
+        from_time_raw = request.data.get('from_time')
+        to_time_raw = request.data.get('to_time')
+        parsed_from_time = None
+        parsed_to_time = None
+
         try:
             start, end = date.fromisoformat(request.data.get('start_date', '')), date.fromisoformat(request.data.get('end_date', ''))
             hours = float(request.data.get('duration_hours') or 0)
@@ -745,15 +764,66 @@ class SubmitLeaveRequestView(EmployeeView):
             raise ValidationError('Enter a valid request type, reason and date range.')
         if kind == 'HALF_DAY' and start != end:
             raise ValidationError('Half-day leave must be for a single date.')
-        if kind == 'PERMISSION' and (start != end or not math.isfinite(hours) or not 0 < hours <= 8):
-            raise ValidationError('Permission must be for one date and between 0 and 8 hours.')
-        leave = LeaveRequest.objects.create(employee=request.user, request_type=kind, start_date=start, end_date=end, duration_hours=hours if kind == 'PERMISSION' else None, reason=reason)
+        if kind == 'PERMISSION':
+            if start != end:
+                raise ValidationError('Permission must be for a single date.')
+
+            if from_time_raw and to_time_raw:
+                def parse_time_val(val):
+                    if not val:
+                        return None
+                    val = str(val).strip()
+                    for fmt in ("%H:%M", "%H:%M:%S", "%I:%M %p", "%I:%M%p", "%I:%M:%S %p"):
+                        try:
+                            return datetime.strptime(val, fmt).time()
+                        except ValueError:
+                            pass
+                    return None
+
+                parsed_from_time = parse_time_val(from_time_raw)
+                parsed_to_time = parse_time_val(to_time_raw)
+
+                if parsed_from_time and parsed_to_time:
+                    dt_from = datetime.combine(start, parsed_from_time)
+                    dt_to = datetime.combine(start, parsed_to_time)
+                    if dt_to <= dt_from:
+                        raise ValidationError('To Time must be later than From Time.')
+                    calc_hours = round((dt_to - dt_from).total_seconds() / 3600.0, 2)
+                    if calc_hours > 0:
+                        hours = calc_hours
+
+            if not math.isfinite(hours) or not 0 < hours <= 8:
+                raise ValidationError('Permission duration must be between 0 and 8 hours.')
+
+        leave = LeaveRequest.objects.create(
+            employee=request.user,
+            request_type=kind,
+            start_date=start,
+            end_date=end,
+            duration_hours=hours if kind == 'PERMISSION' else None,
+            from_time=parsed_from_time if kind == 'PERMISSION' else None,
+            to_time=parsed_to_time if kind == 'PERMISSION' else None,
+            reason=reason
+        )
         from app.services.email_service import send_leave_request_notification_email
         payroll = request.user.payroll_employee
         try:
-            send_leave_request_notification_email(to_email=payroll.user.effective_notification_email, employee_name=payroll.full_name,
-                employee_email=request.user.email, request_type=kind, start_date=str(start), end_date=str(end),
-                duration_hours=leave.duration_hours, reason=reason, request_id=leave.pk, company_name=payroll.user.company_name)
+            from_str = parsed_from_time.strftime("%I:%M %p") if parsed_from_time else ""
+            to_str = parsed_to_time.strftime("%I:%M %p") if parsed_to_time else ""
+            send_leave_request_notification_email(
+                to_email=payroll.user.effective_notification_email,
+                employee_name=payroll.full_name,
+                employee_email=request.user.email,
+                request_type=kind,
+                start_date=str(start),
+                end_date=str(end),
+                duration_hours=leave.duration_hours,
+                from_time=from_str,
+                to_time=to_str,
+                reason=reason,
+                request_id=leave.pk,
+                company_name=payroll.user.company_name
+            )
         except Exception:
             import logging
             logging.getLogger(__name__).warning('Leave notification delivery failed for request %s', leave.pk)

@@ -28,16 +28,23 @@ def haversine_distance(lat1, lon1, lat2, lon2):
     return R * c
 
 def evaluate_attendance_status(check_time: time, leave_request=None, is_weekend=False, cutoff_time=None):
+    effective_cutoff = cutoff_time or CUTOFF_TIME
     if leave_request:
         if leave_request.request_type == 'HALF_DAY':
             return 'HALF_DAY'
         if leave_request.request_type == 'PERMISSION':
+            to_t = getattr(leave_request, 'to_time', None)
+            from_t = getattr(leave_request, 'from_time', None)
+            if to_t:
+                if not from_t or from_t <= effective_cutoff:
+                    return 'PERMISSION' if check_time <= to_t else 'LATE'
+                else:
+                    return 'LATE' if check_time > effective_cutoff else 'PRESENT'
             return 'PERMISSION'
         if leave_request.request_type in ['CASUAL', 'SICK', 'LEAVE']:
             return 'LEAVE'
     if is_weekend:
         return 'WEEKOFF_HALF'
-    effective_cutoff = cutoff_time or CUTOFF_TIME
     return 'LATE' if check_time > effective_cutoff else 'PRESENT'
 
 def extract_face_crop(image_np):
