@@ -599,7 +599,7 @@ class MarkAttendanceView(EmployeeView):
             if not record:
                 record = Attendance.objects.filter(employee=employee, date=today).first()
 
-            if record:
+            if record and record.check_in is not None:
                 if record.check_out:
                     raise ValidationError('Attendance for today is already complete.')
 
@@ -651,6 +651,17 @@ class MarkAttendanceView(EmployeeView):
                         record.check_out = now.time()
                         record.save(update_fields=['check_out', 'updated_at'])
                         kind = 'PUNCH_OUT'
+            elif record and record.check_in is None:
+                weekly_off_days = company.weekly_off_days if (company and company.weekly_off_days is not None) else [6]
+                is_week_off = today.weekday() in weekly_off_days
+                record.check_in = now.time()
+                record.status = evaluate_attendance_status(now.time(), leave, is_weekend=is_week_off, cutoff_time=cutoff)
+                record.punch_latitude = lat
+                record.punch_longitude = lng
+                record.distance_meters = distance
+                record.missed_checkin_notified_at = None
+                record.save(update_fields=['check_in', 'status', 'punch_latitude', 'punch_longitude', 'distance_meters', 'missed_checkin_notified_at', 'updated_at'])
+                kind = 'CHECK_IN'
             else:
                 try:
                     weekly_off_days = company.weekly_off_days if (company and company.weekly_off_days is not None) else [6]
@@ -1088,6 +1099,229 @@ class LeaveActionView(OwnerView):
 # Minutes to wait past an employee's checkout boundary before flagging a missed
 # punch-out - without this, HR would get an email for every employee who simply
 # taps out a few minutes after their shift end, which is normal, not a problem.
+MISSED_CHECKOUT_GRACE_MINUTES = 20
+MISSED_CHECKIN_GRACE_MINUTES = 20
+
+
+class MissedCheckinsView(OwnerView):
+    """Lazily detects employees who haven't punched in past their shift cutoff time
+    (plus a grace period), one-time-notifies HR + the employee by email the first time
+    each one is seen on that day, and returns the still-open list for the notification
+    dropdown and badge. Triggered by polling from the Header notification badge."""
+
+    def get(self, request):
+        now = timezone.localtime()
+        today = now.date()
+
+        from app.models.employee import Employee as PayrollEmployee
+        payroll_employees = PayrollEmployee.objects.select_related('user__company').filter(
+            user=request.user, is_active=True, date_of_joining__lte=today
+        )
+
+        company = getattr(request.user, 'company', None)
+        weekly_off_days = set(company.weekly_off_days if (company and company.weekly_off_days is not None) else [6])
+
+        # If today is company weekly off, no check-ins expected
+        if today.weekday() in weekly_off_days:
+            return Response({'missed_checkins': []})
+
+        flagged = []
+        for payroll in payroll_employees:
+            att_emp = getattr(payroll, 'attendance_profile', None)
+            if not att_emp:
+                att_emp = Employee.objects.filter(
+                    Q(payroll_employee=payroll) | Q(emp_id__iexact=payroll.employee_code) | Q(email__iexact=payroll.email)
+                ).first()
+                if att_emp and not att_emp.payroll_employee_id:
+                    att_emp.payroll_employee = payroll
+                    att_emp.save(update_fields=['payroll_employee'])
+
+            if not att_emp or not att_emp.is_active:
+                continue
+
+            # Check for approved full-day leave
+            leave = LeaveRequest.objects.filter(
+                employee=att_emp, status='APPROVED', start_date__lte=today, end_date__gte=today
+            ).first()
+            if leave and leave.request_type in ['CASUAL', 'SICK', 'LEAVE']:
+                continue
+
+            cutoff, _ = effective_shift_times(payroll, company)
+
+            # If today has permission covering morning start, adjust effective check-in boundary
+            if leave and leave.request_type == 'PERMISSION' and leave.to_time:
+                from_t = getattr(leave, 'from_time', None)
+                if not from_t or from_t <= cutoff:
+                    cutoff = leave.to_time
+
+            boundary_dt = timezone.make_aware(datetime.combine(today, cutoff))
+            if now < boundary_dt + timedelta(minutes=MISSED_CHECKIN_GRACE_MINUTES):
+                continue
+
+            # Check if employee has already checked in today
+            existing_record = Attendance.objects.filter(employee=att_emp, date=today).first()
+            if existing_record and existing_record.check_in is not None:
+                continue
+
+            record = existing_record
+            if not record:
+                try:
+                    record, _ = Attendance.objects.get_or_create(
+                        employee=att_emp,
+                        date=today,
+                        defaults={
+                            'status': 'ABSENT',
+                            'punch_latitude': 0.0,
+                            'punch_longitude': 0.0,
+                            'distance_meters': 0.0,
+                        }
+                    )
+                except Exception:
+                    record = Attendance.objects.filter(employee=att_emp, date=today).first()
+
+            if not record:
+                continue
+
+            flagged.append({
+                'id': record.pk,
+                'employee_id': payroll.pk,
+                'emp_id': payroll.employee_code,
+                'employee_name': payroll.full_name,
+                'date': str(today),
+                'expected_time': format_punch_time(cutoff),
+            })
+
+            if record.missed_checkin_notified_at:
+                continue
+
+            claimed = Attendance.objects.filter(pk=record.pk, missed_checkin_notified_at__isnull=True).update(
+                missed_checkin_notified_at=now
+            )
+            if not claimed:
+                continue
+
+            try:
+                from app.services.email_service import send_missed_checkin_email, send_missed_checkin_reminder_email
+                company_name = getattr(request.user, 'company_name', '') or ''
+                expected_str = format_punch_time(cutoff)
+                send_missed_checkin_email(
+                    to_email=request.user.effective_notification_email,
+                    employee_name=payroll.full_name,
+                    date_str=str(today),
+                    expected_time=expected_str,
+                    company_name=company_name,
+                )
+                if att_emp.email:
+                    send_missed_checkin_reminder_email(
+                        to_email=att_emp.email,
+                        employee_name=payroll.full_name,
+                        date_str=str(today),
+                        expected_time=expected_str,
+                        company_name=company_name,
+                    )
+            except Exception:
+                import logging
+                logging.getLogger(__name__).warning('Missed-checkin email delivery failed for employee %s', att_emp.pk)
+
+        return Response({'missed_checkins': flagged})
+
+
+class UpdateAttendanceCheckinView(OwnerView):
+    """Lets HR fill in or edit a check-in time an employee forgot to punch, correcting
+    the record directly from the Attendance page."""
+
+    def post(self, request):
+        checkin_str = str(request.data.get('check_in', '')).strip()
+        match = re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', checkin_str)
+        if not match:
+            raise ValidationError('Enter the check-in time in HH:MM (24-hour) format.')
+        new_checkin = time(int(checkin_str[:2]), int(checkin_str[3:]))
+
+        record_id = request.data.get('id')
+        date_str = request.data.get('date')
+        employee_id = request.data.get('employee_id')
+
+        q = _owner_attendance_q(request)
+        with transaction.atomic():
+            record = None
+            if record_id:
+                try:
+                    rec_pk = int(record_id)
+                    record = Attendance.objects.select_for_update().filter(q, pk=rec_pk).first()
+                except (ValueError, TypeError):
+                    pass
+
+            if not record and employee_id and date_str:
+                from app.models.employee import Employee as PayrollEmployee
+                payroll = PayrollEmployee.objects.filter(user=request.user, pk=employee_id).first()
+                if not payroll:
+                    raise PermissionDenied('Employee is unavailable.')
+                att_emp = Employee.objects.filter(
+                    Q(payroll_employee=payroll) | Q(emp_id__iexact=payroll.employee_code) | Q(email__iexact=payroll.email)
+                ).first()
+                if not att_emp:
+                    raise ValidationError('Employee portal profile not found.')
+                try:
+                    target_date = datetime.strptime(str(date_str).strip(), '%Y-%m-%d').date()
+                except ValueError:
+                    raise ValidationError('Invalid date format (use YYYY-MM-DD).')
+
+                record = Attendance.objects.select_for_update().filter(employee=att_emp, date=target_date).first()
+                if not record:
+                    company = getattr(request.user, 'company', None)
+                    cutoff, _ = effective_shift_times(payroll, company)
+                    weekly_off_days = company.weekly_off_days if (company and company.weekly_off_days is not None) else [6]
+                    is_week_off = target_date.weekday() in weekly_off_days
+                    leave = LeaveRequest.objects.filter(employee=att_emp, status='APPROVED', start_date__lte=target_date, end_date__gte=target_date).first()
+                    new_status = evaluate_attendance_status(new_checkin, leave, is_weekend=is_week_off, cutoff_time=cutoff)
+                    record = Attendance.objects.create(
+                        employee=att_emp,
+                        date=target_date,
+                        check_in=new_checkin,
+                        status=new_status,
+                        punch_latitude=0.0,
+                        punch_longitude=0.0,
+                        distance_meters=0.0
+                    )
+                    return Response({
+                        'detail': 'Check-in time recorded.',
+                        'id': record.pk,
+                        'check_in': format_punch_time(record.check_in),
+                        'status': record.status
+                    })
+
+            if not record:
+                raise PermissionDenied('Attendance record is unavailable.')
+
+            if record.check_out and new_checkin >= record.check_out:
+                payroll = record.employee.payroll_employee if record.employee else None
+                is_night_shift = False
+                if payroll:
+                    company = getattr(payroll.user, 'company', None)
+                    cutoff, checkout_boundary = effective_shift_times(payroll, company)
+                    is_night_shift = cutoff > checkout_boundary
+                if not is_night_shift:
+                    raise ValidationError('Check-in time must be earlier than check-out time.')
+
+            payroll = record.employee.payroll_employee if record.employee else None
+            company = getattr(payroll.user, 'company', None) if (payroll and getattr(payroll, 'user', None)) else None
+            cutoff, _ = effective_shift_times(payroll, company) if payroll else (CUTOFF_TIME, CHECKOUT_START_TIME)
+            weekly_off_days = company.weekly_off_days if (company and company.weekly_off_days is not None) else [6]
+            is_week_off = record.date.weekday() in weekly_off_days
+            leave = LeaveRequest.objects.filter(employee=record.employee, status='APPROVED', start_date__lte=record.date, end_date__gte=record.date).first()
+
+            record.check_in = new_checkin
+            record.status = evaluate_attendance_status(new_checkin, leave, is_weekend=is_week_off, cutoff_time=cutoff)
+            record.missed_checkin_notified_at = None
+            record.save(update_fields=['check_in', 'status', 'missed_checkin_notified_at', 'updated_at'])
+
+        return Response({
+            'detail': 'Check-in time updated.',
+            'id': record.pk,
+            'check_in': format_punch_time(record.check_in),
+            'status': record.status
+        })
+
 MISSED_CHECKOUT_GRACE_MINUTES = 20
 
 

@@ -6,6 +6,7 @@ from .secure_views import (
     LookupEmployeeView, MonthlySummaryView, SyncToPayslipProView, MeView, LogoutView, GoogleNonceView, GoogleLoginView,
     AttendanceForgotPasswordView, AttendanceResetPasswordView,
     MissedCheckoutsView, UpdateAttendanceCheckoutView,
+    MissedCheckinsView, UpdateAttendanceCheckinView,
 )
 
 urlpatterns = [
@@ -30,6 +31,8 @@ urlpatterns = [
     path('leave-request/', SubmitLeaveRequestView.as_view(), name='leave-request'),
     path('my-leaves/', MyLeaveRequestsView.as_view(), name='my-leaves'),
     path('leave-action/', LeaveActionView.as_view(), name='leave-action'),
+    path('missed-checkins/', MissedCheckinsView.as_view(), name='missed-checkins'),
+    path('update-checkin/', UpdateAttendanceCheckinView.as_view(), name='update-checkin'),
     path('missed-checkouts/', MissedCheckoutsView.as_view(), name='missed-checkouts'),
     path('update-checkout/', UpdateAttendanceCheckoutView.as_view(), name='update-checkout'),
 ]

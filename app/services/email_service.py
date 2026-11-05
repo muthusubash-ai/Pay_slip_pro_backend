@@ -817,6 +817,87 @@ def send_missed_checkout_email(
     return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_ATTENDANCE)
 
 
+def send_missed_checkin_email(
+    to_email: str, employee_name: str, date_str: str, expected_time: str = "", company_name: str = "",
+) -> bool:
+    """Notify HR that an employee has missed punching in for their scheduled shift."""
+    if not to_email or "@" not in to_email:
+        logger.warning("Invalid HR email for missed-checkin notice: %s", to_email)
+        return False
+
+    from html import escape
+    sender_name = company_name or getattr(settings, "APP_NAME", "Pay Slip Pro")
+    subject = f"Missed Punch-In Alert: {employee_name} on {date_str}"
+    employee_name_esc, date_str_esc, expected_time_esc, sender_name_esc = (
+        escape(str(v)) for v in (employee_name, date_str, expected_time or 'Shift Start', sender_name)
+    )
+
+    html_body = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px; color: #1e293b;">
+  <div style="max-width: 460px; margin: 0 auto; background-color: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #e2e8f0; box-shadow: 0 4px 14px rgba(0,0,0,0.06);">
+    <div style="background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%); color: #ffffff; padding: 24px 20px; text-align: center;">
+      <div style="font-size: 20px; font-weight: 800;">{sender_name_esc}</div>
+      <div style="font-size: 13px; opacity: 0.95; margin-top: 4px;">Missed Punch-In Alert</div>
+    </div>
+    <div style="padding: 24px 20px;">
+      <p style="margin-top: 0; font-size: 14px;">Dear HR,</p>
+      <p style="font-size: 13px; color: #475569; line-height: 1.6;">
+        <strong>{employee_name_esc}</strong> has not recorded a Check-In for today's shift. Please check if the employee
+        is present or adjust their attendance record from the Attendance Management page.
+      </p>
+      <table style="width: 100%; border-collapse: collapse; font-size: 13px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
+        <tr><td style="padding: 10px 14px; color: #64748b; border-bottom: 1px solid #e2e8f0;">Date</td><td style="padding: 10px 14px; text-align: right; font-weight: 700; border-bottom: 1px solid #e2e8f0;">{date_str_esc}</td></tr>
+        <tr><td style="padding: 10px 14px; color: #64748b;">Scheduled In Time</td><td style="padding: 10px 14px; text-align: right; font-weight: 700;">{expected_time_esc}</td></tr>
+        <tr><td style="padding: 10px 14px; color: #64748b;">Current Status</td><td style="padding: 10px 14px; text-align: right; font-weight: 700; color: #dc2626;">Missing Check-In</td></tr>
+      </table>
+      <p style="font-size: 12px; color: #94a3b8; margin-top: 20px;">Best regards,<br><strong>HR &amp; Administration Team</strong><br>{sender_name_esc}</p>
+    </div>
+  </div>
+</body>
+</html>"""
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_ATTENDANCE)
+
+
+def send_missed_checkin_reminder_email(
+    to_email: str, employee_name: str, date_str: str, expected_time: str = "", company_name: str = "",
+) -> bool:
+    """Remind the employee themselves that they have not punched in yet today."""
+    if not to_email or "@" not in to_email:
+        logger.warning("Invalid employee email for missed-checkin reminder: %s", to_email)
+        return False
+
+    from html import escape
+    sender_name = company_name or getattr(settings, "APP_NAME", "Pay Slip Pro")
+    subject = f"Reminder: You haven't punched in today ({date_str})"
+    employee_name_esc, date_str_esc, expected_time_esc, sender_name_esc = (
+        escape(str(v)) for v in (employee_name, date_str, expected_time or 'Shift Start', sender_name)
+    )
+
+    html_body = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px; color: #1e293b;">
+  <div style="max-width: 460px; margin: 0 auto; background-color: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #e2e8f0; box-shadow: 0 4px 14px rgba(0,0,0,0.06);">
+    <div style="background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%); color: #ffffff; padding: 24px 20px; text-align: center;">
+      <div style="font-size: 20px; font-weight: 800;">{sender_name_esc}</div>
+      <div style="font-size: 13px; opacity: 0.95; margin-top: 4px;">Missed Punch-In Reminder</div>
+    </div>
+    <div style="padding: 24px 20px;">
+      <p style="margin-top: 0; font-size: 14px;">Dear <strong>{employee_name_esc}</strong>,</p>
+      <p style="font-size: 13px; color: #475569; line-height: 1.6;">
+        Our system noticed that you haven't punched in for work today (<strong>{date_str_esc}</strong>, scheduled at <strong>{expected_time_esc}</strong>).
+        If you are at the office, please punch in right away via the Attendance Portal or contact HR if you are on leave or forgot.
+      </p>
+      <p style="font-size: 12px; color: #94a3b8; margin-top: 20px;">Best regards,<br><strong>HR &amp; Administration Team</strong><br>{sender_name_esc}</p>
+    </div>
+  </div>
+</body>
+</html>"""
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_ATTENDANCE)
+
+
 def send_missed_checkout_reminder_email(
     to_email: str, employee_name: str, date_str: str, check_in: str, company_name: str = "",
 ) -> bool:
@@ -847,6 +928,168 @@ def send_missed_checkout_reminder_email(
         You checked in on <strong>{date_str_esc}</strong> at <strong>{check_in_esc}</strong> but we didn't see a
         check-out. HR has been notified and will correct your record - please reach out to them if the check-in
         itself looks wrong.
+      </p>
+      <p style="font-size: 12px; color: #94a3b8; margin-top: 20px;">Best regards,<br><strong>HR &amp; Administration Team</strong><br>{sender_name_esc}</p>
+    </div>
+  </div>
+</body>
+</html>"""
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_ATTENDANCE)
+
+
+def send_missed_checkin_email(
+    to_email: str, employee_name: str, date_str: str, expected_time: str = "", company_name: str = "",
+) -> bool:
+    """Notify HR that an employee has missed punching in for their scheduled shift."""
+    if not to_email or "@" not in to_email:
+        logger.warning("Invalid HR email for missed-checkin notice: %s", to_email)
+        return False
+
+    from html import escape
+    sender_name = company_name or getattr(settings, "APP_NAME", "Pay Slip Pro")
+    subject = f"Missed Punch-In Alert: {employee_name} on {date_str}"
+    employee_name_esc, date_str_esc, expected_time_esc, sender_name_esc = (
+        escape(str(v)) for v in (employee_name, date_str, expected_time or 'Shift Start', sender_name)
+    )
+
+    html_body = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px; color: #1e293b;">
+  <div style="max-width: 460px; margin: 0 auto; background-color: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #e2e8f0; box-shadow: 0 4px 14px rgba(0,0,0,0.06);">
+    <div style="background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%); color: #ffffff; padding: 24px 20px; text-align: center;">
+      <div style="font-size: 20px; font-weight: 800;">{sender_name_esc}</div>
+      <div style="font-size: 13px; opacity: 0.95; margin-top: 4px;">Missed Punch-In Alert</div>
+    </div>
+    <div style="padding: 24px 20px;">
+      <p style="margin-top: 0; font-size: 14px;">Dear HR,</p>
+      <p style="font-size: 13px; color: #475569; line-height: 1.6;">
+        <strong>{employee_name_esc}</strong> has not recorded a Check-In for today's shift. Please check if the employee
+        is present or adjust their attendance record from the Attendance Management page.
+      </p>
+      <table style="width: 100%; border-collapse: collapse; font-size: 13px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
+        <tr><td style="padding: 10px 14px; color: #64748b; border-bottom: 1px solid #e2e8f0;">Date</td><td style="padding: 10px 14px; text-align: right; font-weight: 700; border-bottom: 1px solid #e2e8f0;">{date_str_esc}</td></tr>
+        <tr><td style="padding: 10px 14px; color: #64748b;">Scheduled In Time</td><td style="padding: 10px 14px; text-align: right; font-weight: 700;">{expected_time_esc}</td></tr>
+        <tr><td style="padding: 10px 14px; color: #64748b;">Current Status</td><td style="padding: 10px 14px; text-align: right; font-weight: 700; color: #dc2626;">Missing Check-In</td></tr>
+      </table>
+      <p style="font-size: 12px; color: #94a3b8; margin-top: 20px;">Best regards,<br><strong>HR &amp; Administration Team</strong><br>{sender_name_esc}</p>
+    </div>
+  </div>
+</body>
+</html>"""
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_ATTENDANCE)
+
+
+def send_missed_checkin_reminder_email(
+    to_email: str, employee_name: str, date_str: str, expected_time: str = "", company_name: str = "",
+) -> bool:
+    """Remind the employee themselves that they have not punched in yet today."""
+    if not to_email or "@" not in to_email:
+        logger.warning("Invalid employee email for missed-checkin reminder: %s", to_email)
+        return False
+
+    from html import escape
+    sender_name = company_name or getattr(settings, "APP_NAME", "Pay Slip Pro")
+    subject = f"Reminder: You haven't punched in today ({date_str})"
+    employee_name_esc, date_str_esc, expected_time_esc, sender_name_esc = (
+        escape(str(v)) for v in (employee_name, date_str, expected_time or 'Shift Start', sender_name)
+    )
+
+    html_body = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px; color: #1e293b;">
+  <div style="max-width: 460px; margin: 0 auto; background-color: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #e2e8f0; box-shadow: 0 4px 14px rgba(0,0,0,0.06);">
+    <div style="background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%); color: #ffffff; padding: 24px 20px; text-align: center;">
+      <div style="font-size: 20px; font-weight: 800;">{sender_name_esc}</div>
+      <div style="font-size: 13px; opacity: 0.95; margin-top: 4px;">Missed Punch-In Reminder</div>
+    </div>
+    <div style="padding: 24px 20px;">
+      <p style="margin-top: 0; font-size: 14px;">Dear <strong>{employee_name_esc}</strong>,</p>
+      <p style="font-size: 13px; color: #475569; line-height: 1.6;">
+        Our system noticed that you haven't punched in for work today (<strong>{date_str_esc}</strong>, scheduled at <strong>{expected_time_esc}</strong>).
+        If you are at the office, please punch in right away via the Attendance Portal or contact HR if you are on leave or forgot.
+      </p>
+      <p style="font-size: 12px; color: #94a3b8; margin-top: 20px;">Best regards,<br><strong>HR &amp; Administration Team</strong><br>{sender_name_esc}</p>
+    </div>
+  </div>
+</body>
+</html>"""
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_ATTENDANCE)
+
+
+def send_missed_checkin_email(
+    to_email: str, employee_name: str, date_str: str, expected_time: str = "", company_name: str = "",
+) -> bool:
+    """Notify HR that an employee has missed punching in for their scheduled shift."""
+    if not to_email or "@" not in to_email:
+        logger.warning("Invalid HR email for missed-checkin notice: %s", to_email)
+        return False
+
+    from html import escape
+    sender_name = company_name or getattr(settings, "APP_NAME", "Pay Slip Pro")
+    subject = f"Missed Punch-In Alert: {employee_name} on {date_str}"
+    employee_name_esc, date_str_esc, expected_time_esc, sender_name_esc = (
+        escape(str(v)) for v in (employee_name, date_str, expected_time or 'Shift Start', sender_name)
+    )
+
+    html_body = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px; color: #1e293b;">
+  <div style="max-width: 460px; margin: 0 auto; background-color: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #e2e8f0; box-shadow: 0 4px 14px rgba(0,0,0,0.06);">
+    <div style="background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%); color: #ffffff; padding: 24px 20px; text-align: center;">
+      <div style="font-size: 20px; font-weight: 800;">{sender_name_esc}</div>
+      <div style="font-size: 13px; opacity: 0.95; margin-top: 4px;">Missed Punch-In Alert</div>
+    </div>
+    <div style="padding: 24px 20px;">
+      <p style="margin-top: 0; font-size: 14px;">Dear HR,</p>
+      <p style="font-size: 13px; color: #475569; line-height: 1.6;">
+        <strong>{employee_name_esc}</strong> has not recorded a Check-In for today's shift. Please check if the employee
+        is present or adjust their attendance record from the Attendance Management page.
+      </p>
+      <table style="width: 100%; border-collapse: collapse; font-size: 13px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
+        <tr><td style="padding: 10px 14px; color: #64748b; border-bottom: 1px solid #e2e8f0;">Date</td><td style="padding: 10px 14px; text-align: right; font-weight: 700; border-bottom: 1px solid #e2e8f0;">{date_str_esc}</td></tr>
+        <tr><td style="padding: 10px 14px; color: #64748b;">Scheduled In Time</td><td style="padding: 10px 14px; text-align: right; font-weight: 700;">{expected_time_esc}</td></tr>
+        <tr><td style="padding: 10px 14px; color: #64748b;">Current Status</td><td style="padding: 10px 14px; text-align: right; font-weight: 700; color: #dc2626;">Missing Check-In</td></tr>
+      </table>
+      <p style="font-size: 12px; color: #94a3b8; margin-top: 20px;">Best regards,<br><strong>HR &amp; Administration Team</strong><br>{sender_name_esc}</p>
+    </div>
+  </div>
+</body>
+</html>"""
+    return _send_email(to_email, subject, html_body, company_name=company_name, category=CATEGORY_ATTENDANCE)
+
+
+def send_missed_checkin_reminder_email(
+    to_email: str, employee_name: str, date_str: str, expected_time: str = "", company_name: str = "",
+) -> bool:
+    """Remind the employee themselves that they have not punched in yet today."""
+    if not to_email or "@" not in to_email:
+        logger.warning("Invalid employee email for missed-checkin reminder: %s", to_email)
+        return False
+
+    from html import escape
+    sender_name = company_name or getattr(settings, "APP_NAME", "Pay Slip Pro")
+    subject = f"Reminder: You haven't punched in today ({date_str})"
+    employee_name_esc, date_str_esc, expected_time_esc, sender_name_esc = (
+        escape(str(v)) for v in (employee_name, date_str, expected_time or 'Shift Start', sender_name)
+    )
+
+    html_body = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px; color: #1e293b;">
+  <div style="max-width: 460px; margin: 0 auto; background-color: #ffffff; border-radius: 16px; overflow: hidden; border: 1px solid #e2e8f0; box-shadow: 0 4px 14px rgba(0,0,0,0.06);">
+    <div style="background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%); color: #ffffff; padding: 24px 20px; text-align: center;">
+      <div style="font-size: 20px; font-weight: 800;">{sender_name_esc}</div>
+      <div style="font-size: 13px; opacity: 0.95; margin-top: 4px;">Missed Punch-In Reminder</div>
+    </div>
+    <div style="padding: 24px 20px;">
+      <p style="margin-top: 0; font-size: 14px;">Dear <strong>{employee_name_esc}</strong>,</p>
+      <p style="font-size: 13px; color: #475569; line-height: 1.6;">
+        Our system noticed that you haven't punched in for work today (<strong>{date_str_esc}</strong>, scheduled at <strong>{expected_time_esc}</strong>).
+        If you are at the office, please punch in right away via the Attendance Portal or contact HR if you are on leave or forgot.
       </p>
       <p style="font-size: 12px; color: #94a3b8; margin-top: 20px;">Best regards,<br><strong>HR &amp; Administration Team</strong><br>{sender_name_esc}</p>
     </div>
