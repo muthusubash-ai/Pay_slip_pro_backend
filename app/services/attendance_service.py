@@ -48,6 +48,11 @@ def allocate_weekoff_pool(
             if remaining >= 2:
                 leave_status_by_date[d] = AttendanceStatus.weekoff
                 remaining -= 2
+            elif remaining == 1:
+                # 1 unit remaining in the pool offsets 0.5 day of this full-day leave,
+                # converting it to a half day (0.5 day deduction).
+                half_day_status_by_date[d] = AttendanceStatus.half_day
+                remaining -= 1
             else:
                 leave_status_by_date[d] = AttendanceStatus.leave
         else:
@@ -314,6 +319,9 @@ def get_monthly_attendance(
                 if remaining_units >= 2:
                     status = AttendanceStatus.weekoff
                     remaining_units -= 2
+                elif remaining_units == 1:
+                    status = AttendanceStatus.half_day
+                    remaining_units -= 1
                 else:
                     status = AttendanceStatus.leave
             rec_id = None
