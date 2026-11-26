@@ -39,6 +39,7 @@ from .security import (
     parse_face_vector,
     set_session,
     extend_session,
+    verify_liveness_pair,
 )
 
 FACE_MATCH_THRESHOLD = 0.55
@@ -432,7 +433,10 @@ class EmployeeRegisterView(PublicView):
             raise PermissionDenied('This account is already registered. Please log in instead.')
 
         check_password_strength(password, payroll)
-        vector = encode_photo(request.FILES.get('face_image'))
+        face_upload = request.FILES.get('face_image')
+        liveness_upload = request.FILES.get('liveness_image')
+        vector = encode_photo(face_upload)
+        verify_liveness_pair(face_upload, liveness_upload, vector)
         with transaction.atomic():
             if invitation:
                 try:
@@ -570,7 +574,10 @@ class MarkAttendanceView(EmployeeView):
         distance = haversine_distance(float(company.office_lat), float(company.office_lng), lat, lng)
         if distance > company.allowed_radius_meters:
             raise PermissionDenied('Attendance is allowed only within the configured office area.')
-        captured = encode_photo(request.FILES.get('face_image'))
+        face_upload = request.FILES.get('face_image')
+        liveness_upload = request.FILES.get('liveness_image')
+        captured = encode_photo(face_upload)
+        verify_liveness_pair(face_upload, liveness_upload, captured)
         parsed_stored = parse_face_vector(employee.face_encoding)
         if not parsed_stored or len(parsed_stored) != 128:
             raise PermissionDenied('No registered face photo found for your account. Please ask your administrator for a new invitation to enroll your face.')
@@ -628,7 +635,10 @@ class MarkAttendanceView(EmployeeView):
                     permission_leave = leave if (leave and leave.request_type == 'PERMISSION') else None
 
                     if is_early and not permission_leave and (not leave or leave.request_type != 'HALF_DAY'):
-                        raise PermissionDenied('Early checkout requires an approved permission or half-day request.')
+                        checkout_str = checkout_boundary.strftime('%I:%M %p').lstrip('0')
+                        raise ValidationError(
+                            f'Your check-out time ({checkout_str}) has not been reached yet. Please wait until {checkout_str}, or if you want to check out early, please use the Permission section.'
+                        )
 
                     step_out = False
                     if is_early and permission_leave and not record.permission_out:
@@ -1096,134 +1106,136 @@ class LeaveActionView(OwnerView):
         return Response(leave_data(leave))
 
 
-# Minutes to wait past an employee's checkout boundary before flagging a missed
-# punch-out - without this, HR would get an email for every employee who simply
-# taps out a few minutes after their shift end, which is normal, not a problem.
-MISSED_CHECKOUT_GRACE_MINUTES = 20
-MISSED_CHECKIN_GRACE_MINUTES = 20
+# Minutes to wait past an employee's shift start / checkout boundary before
+# flagging a missed punch - 10 minutes gives a fair grace window while
+# notifying HR + the employee promptly.
+MISSED_CHECKOUT_GRACE_MINUTES = 10
+MISSED_CHECKIN_GRACE_MINUTES = 10
 
 
-class MissedCheckinsView(OwnerView):
-    """Lazily detects employees who haven't punched in past their shift cutoff time
-    (plus a grace period), one-time-notifies HR + the employee by email the first time
-    each one is seen on that day, and returns the still-open list for the notification
-    dropdown and badge. Triggered by polling from the Header notification badge."""
+def collect_and_notify_missed_checkins(owner_user):
+    """Detect employees under ``owner_user`` who haven't punched in past their
+    shift cutoff + MISSED_CHECKIN_GRACE_MINUTES, send one-time HR + employee
+    reminder emails, and return the still-open list."""
+    now = timezone.localtime()
+    today = now.date()
 
-    def get(self, request):
-        now = timezone.localtime()
-        today = now.date()
+    from app.models.employee import Employee as PayrollEmployee
+    payroll_employees = PayrollEmployee.objects.select_related('user__company').filter(
+        user=owner_user, is_active=True, date_of_joining__lte=today
+    )
 
-        from app.models.employee import Employee as PayrollEmployee
-        payroll_employees = PayrollEmployee.objects.select_related('user__company').filter(
-            user=request.user, is_active=True, date_of_joining__lte=today
-        )
+    company = getattr(owner_user, 'company', None)
+    weekly_off_days = set(company.weekly_off_days if (company and company.weekly_off_days is not None) else [6])
 
-        company = getattr(request.user, 'company', None)
-        weekly_off_days = set(company.weekly_off_days if (company and company.weekly_off_days is not None) else [6])
+    if today.weekday() in weekly_off_days:
+        return []
 
-        # If today is company weekly off, no check-ins expected
-        if today.weekday() in weekly_off_days:
-            return Response({'missed_checkins': []})
-
-        flagged = []
-        for payroll in payroll_employees:
-            att_emp = getattr(payroll, 'attendance_profile', None)
-            if not att_emp:
-                att_emp = Employee.objects.filter(
-                    Q(payroll_employee=payroll) | Q(emp_id__iexact=payroll.employee_code) | Q(email__iexact=payroll.email)
-                ).first()
-                if att_emp and not att_emp.payroll_employee_id:
-                    att_emp.payroll_employee = payroll
-                    att_emp.save(update_fields=['payroll_employee'])
-
-            if not att_emp or not att_emp.is_active:
-                continue
-
-            # Check for approved full-day leave
-            leave = LeaveRequest.objects.filter(
-                employee=att_emp, status='APPROVED', start_date__lte=today, end_date__gte=today
+    flagged = []
+    for payroll in payroll_employees:
+        att_emp = getattr(payroll, 'attendance_profile', None)
+        if not att_emp:
+            att_emp = Employee.objects.filter(
+                Q(payroll_employee=payroll) | Q(emp_id__iexact=payroll.employee_code) | Q(email__iexact=payroll.email)
             ).first()
-            if leave and leave.request_type in ['CASUAL', 'SICK', 'LEAVE']:
-                continue
+            if att_emp and not att_emp.payroll_employee_id:
+                att_emp.payroll_employee = payroll
+                att_emp.save(update_fields=['payroll_employee'])
 
-            cutoff, _ = effective_shift_times(payroll, company)
+        if not att_emp or not att_emp.is_active:
+            continue
 
-            # If today has permission covering morning start, adjust effective check-in boundary
-            if leave and leave.request_type == 'PERMISSION' and leave.to_time:
-                from_t = getattr(leave, 'from_time', None)
-                if not from_t or from_t <= cutoff:
-                    cutoff = leave.to_time
+        leave = LeaveRequest.objects.filter(
+            employee=att_emp, status='APPROVED', start_date__lte=today, end_date__gte=today
+        ).first()
+        if leave and leave.request_type in ['CASUAL', 'SICK', 'LEAVE']:
+            continue
 
-            boundary_dt = timezone.make_aware(datetime.combine(today, cutoff))
-            if now < boundary_dt + timedelta(minutes=MISSED_CHECKIN_GRACE_MINUTES):
-                continue
+        cutoff, _ = effective_shift_times(payroll, company)
 
-            # Check if employee has already checked in today
-            existing_record = Attendance.objects.filter(employee=att_emp, date=today).first()
-            if existing_record and existing_record.check_in is not None:
-                continue
+        if leave and leave.request_type == 'PERMISSION' and leave.to_time:
+            from_t = getattr(leave, 'from_time', None)
+            if not from_t or from_t <= cutoff:
+                cutoff = leave.to_time
 
-            record = existing_record
-            if not record:
-                try:
-                    record, _ = Attendance.objects.get_or_create(
-                        employee=att_emp,
-                        date=today,
-                        defaults={
-                            'status': 'ABSENT',
-                            'punch_latitude': 0.0,
-                            'punch_longitude': 0.0,
-                            'distance_meters': 0.0,
-                        }
-                    )
-                except Exception:
-                    record = Attendance.objects.filter(employee=att_emp, date=today).first()
+        boundary_dt = timezone.make_aware(datetime.combine(today, cutoff))
+        if now < boundary_dt + timedelta(minutes=MISSED_CHECKIN_GRACE_MINUTES):
+            continue
 
-            if not record:
-                continue
+        existing_record = Attendance.objects.filter(employee=att_emp, date=today).first()
+        if existing_record and existing_record.check_in is not None:
+            continue
 
-            flagged.append({
-                'id': record.pk,
-                'employee_id': payroll.pk,
-                'emp_id': payroll.employee_code,
-                'employee_name': payroll.full_name,
-                'date': str(today),
-                'expected_time': format_punch_time(cutoff),
-            })
-
-            if record.missed_checkin_notified_at:
-                continue
-
-            claimed = Attendance.objects.filter(pk=record.pk, missed_checkin_notified_at__isnull=True).update(
-                missed_checkin_notified_at=now
-            )
-            if not claimed:
-                continue
-
+        record = existing_record
+        if not record:
             try:
-                from app.services.email_service import send_missed_checkin_email, send_missed_checkin_reminder_email
-                company_name = getattr(request.user, 'company_name', '') or ''
-                expected_str = format_punch_time(cutoff)
-                send_missed_checkin_email(
-                    to_email=request.user.effective_notification_email,
+                record, _ = Attendance.objects.get_or_create(
+                    employee=att_emp,
+                    date=today,
+                    defaults={
+                        'status': 'ABSENT',
+                        'punch_latitude': 0.0,
+                        'punch_longitude': 0.0,
+                        'distance_meters': 0.0,
+                    }
+                )
+            except Exception:
+                record = Attendance.objects.filter(employee=att_emp, date=today).first()
+
+        if not record:
+            continue
+
+        flagged.append({
+            'id': record.pk,
+            'employee_id': payroll.pk,
+            'emp_id': payroll.employee_code,
+            'employee_name': payroll.full_name,
+            'date': str(today),
+            'expected_time': format_punch_time(cutoff),
+        })
+
+        if record.missed_checkin_notified_at:
+            continue
+
+        claimed = Attendance.objects.filter(pk=record.pk, missed_checkin_notified_at__isnull=True).update(
+            missed_checkin_notified_at=now
+        )
+        if not claimed:
+            continue
+
+        try:
+            from app.services.email_service import send_missed_checkin_email, send_missed_checkin_reminder_email
+            company_name = getattr(owner_user, 'company_name', '') or ''
+            expected_str = format_punch_time(cutoff)
+            send_missed_checkin_email(
+                to_email=owner_user.effective_notification_email,
+                employee_name=payroll.full_name,
+                date_str=str(today),
+                expected_time=expected_str,
+                company_name=company_name,
+            )
+            if att_emp.email:
+                send_missed_checkin_reminder_email(
+                    to_email=att_emp.email,
                     employee_name=payroll.full_name,
                     date_str=str(today),
                     expected_time=expected_str,
                     company_name=company_name,
                 )
-                if att_emp.email:
-                    send_missed_checkin_reminder_email(
-                        to_email=att_emp.email,
-                        employee_name=payroll.full_name,
-                        date_str=str(today),
-                        expected_time=expected_str,
-                        company_name=company_name,
-                    )
-            except Exception:
-                import logging
-                logging.getLogger(__name__).warning('Missed-checkin email delivery failed for employee %s', att_emp.pk)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning('Missed-checkin email delivery failed for employee %s', att_emp.pk)
 
-        return Response({'missed_checkins': flagged})
+    return flagged
+
+
+class MissedCheckinsView(OwnerView):
+    """Detects employees who haven't punched in past their shift cutoff time
+    (plus a 10-minute grace period), notifies HR + the employee by email, and
+    returns the still-open list for the notification dropdown and badge."""
+
+    def get(self, request):
+        return Response({'missed_checkins': collect_and_notify_missed_checkins(request.user)})
 
 
 class UpdateAttendanceCheckinView(OwnerView):
@@ -1325,66 +1337,72 @@ class UpdateAttendanceCheckinView(OwnerView):
 MISSED_CHECKOUT_GRACE_MINUTES = 20
 
 
-class MissedCheckoutsView(OwnerView):
-    """Lazily detects check-ins with no check-out past the employee's shift end
-    (plus a grace period), one-time-notifies HR + the employee by email the first
-    time each one is seen, and returns the still-open list for the notification
-    dropdown. There's no cron in this project, so this is triggered by polling
-    (the Header notification badge) rather than running on a schedule."""
+def collect_and_notify_missed_checkouts(owner_user=None):
+    """Detect check-ins with no check-out past shift end + MISSED_CHECKOUT_GRACE_MINUTES,
+    send one-time HR + employee reminder emails, and return the still-open list."""
+    now = timezone.localtime()
+    qs = Attendance.objects.select_related('employee__payroll_employee__user').filter(
+        check_in__isnull=False, check_out__isnull=True,
+    )
+    if owner_user is not None:
+        qs = qs.filter(employee__payroll_employee__user=owner_user)
 
-    def get(self, request):
-        q = _owner_attendance_q(request)
-        now = timezone.localtime()
-        open_records = Attendance.objects.select_related('employee__payroll_employee__user').filter(
-            q, check_in__isnull=False, check_out__isnull=True,
+    flagged = []
+    for record in qs:
+        payroll = record.employee.payroll_employee if record.employee else None
+        if not payroll:
+            continue
+        company = getattr(payroll.user, 'company', None)
+        cutoff, checkout_boundary = effective_shift_times(payroll, company)
+        boundary_dt = timezone.make_aware(datetime.combine(record.date, checkout_boundary))
+        if cutoff > checkout_boundary:
+            boundary_dt += timedelta(days=1)
+        if now < boundary_dt + timedelta(minutes=MISSED_CHECKOUT_GRACE_MINUTES):
+            continue
+
+        flagged.append(record)
+        if record.missed_checkout_notified_at:
+            continue
+
+        claimed = Attendance.objects.filter(pk=record.pk, missed_checkout_notified_at__isnull=True).update(
+            missed_checkout_notified_at=now
         )
+        if not claimed:
+            continue
 
-        flagged = []
-        for record in open_records:
-            payroll = record.employee.payroll_employee if record.employee else None
-            if not payroll:
-                continue
-            company = getattr(payroll.user, 'company', None)
-            cutoff, checkout_boundary = effective_shift_times(payroll, company)
-            boundary_dt = timezone.make_aware(datetime.combine(record.date, checkout_boundary))
-            if cutoff > checkout_boundary:  # night shift crosses midnight
-                boundary_dt += timedelta(days=1)
-            if now < boundary_dt + timedelta(minutes=MISSED_CHECKOUT_GRACE_MINUTES):
-                continue
-
-            flagged.append(record)
-            if record.missed_checkout_notified_at:
-                continue
-
-            claimed = Attendance.objects.filter(pk=record.pk, missed_checkout_notified_at__isnull=True).update(
-                missed_checkout_notified_at=now
+        try:
+            from app.services.email_service import send_missed_checkout_email, send_missed_checkout_reminder_email
+            company_name = getattr(payroll.user, 'company_name', '') or ''
+            check_in_str = format_punch_time(record.check_in)
+            send_missed_checkout_email(
+                to_email=payroll.user.effective_notification_email,
+                employee_name=payroll.full_name,
+                date_str=str(record.date),
+                check_in=check_in_str,
+                company_name=company_name,
             )
-            if not claimed:
-                continue  # another request already claimed/sent this one
-
-            try:
-                from app.services.email_service import send_missed_checkout_email, send_missed_checkout_reminder_email
-                company_name = getattr(payroll.user, 'company_name', '') or ''
-                check_in_str = format_punch_time(record.check_in)
-                send_missed_checkout_email(
-                    to_email=payroll.user.effective_notification_email,
+            if record.employee.email:
+                send_missed_checkout_reminder_email(
+                    to_email=record.employee.email,
                     employee_name=payroll.full_name,
                     date_str=str(record.date),
                     check_in=check_in_str,
                     company_name=company_name,
                 )
-                if record.employee.email:
-                    send_missed_checkout_reminder_email(
-                        to_email=record.employee.email,
-                        employee_name=payroll.full_name,
-                        date_str=str(record.date),
-                        check_in=check_in_str,
-                        company_name=company_name,
-                    )
-            except Exception:
-                import logging
-                logging.getLogger(__name__).warning('Missed-checkout email delivery failed for attendance %s', record.pk)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning('Missed-checkout email delivery failed for attendance %s', record.pk)
 
+    return flagged
+
+
+class MissedCheckoutsView(OwnerView):
+    """Detects check-ins with no check-out past the employee's shift end
+    (plus a 10-minute grace period), notifies HR + the employee by email,
+    and returns the still-open list for the notification dropdown."""
+
+    def get(self, request):
+        flagged = collect_and_notify_missed_checkouts(request.user)
         return Response({'missed_checkouts': [
             {
                 'id': r.pk,

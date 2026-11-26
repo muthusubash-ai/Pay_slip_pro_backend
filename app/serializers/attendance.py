@@ -41,6 +41,8 @@ class AttendanceResponseSerializer(serializers.Serializer):
     biometric_status = serializers.CharField(required=False, allow_null=True)
     leave_type = serializers.CharField(required=False, allow_null=True)
     distance_meters = serializers.FloatField(required=False, allow_null=True)
+    missed_punch_type = serializers.CharField(required=False, allow_null=True)
+    missed_punch_reason = serializers.CharField(required=False, allow_null=True)
 
 
 class EmployeeLeavesSummarySerializer(serializers.Serializer):

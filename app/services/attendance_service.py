@@ -167,9 +167,54 @@ def bulk_mark_leaves(
         permission_set = {d for d in (permission_dates or []) if d.weekday() not in weekly_off_weekdays}
         full_day_dates = {d for d in set(leave_dates) if d.weekday() not in weekly_off_weekdays}
         half_day_dates_filtered = {d for d in set(half_day_dates or []) if d.weekday() not in weekly_off_weekdays}
-        leave_status_by_date, half_day_status_by_date = allocate_weekoff_pool(
-            full_day_dates, half_day_dates_filtered, pool_units=get_weekoff_pool_units(user)
+        from attendance.models import Employee as BioEmployee, Attendance as BioAttendance, LeaveRequest
+        from attendance.secure_views import (
+            effective_shift_times,
+            MISSED_CHECKIN_GRACE_MINUTES,
+            MISSED_CHECKOUT_GRACE_MINUTES,
         )
+        from django.utils import timezone as dj_tz
+        now_local = dj_tz.localtime()
+        today_local = now_local.date()
+
+        bio_emp = BioEmployee.objects.filter(payroll_employee=employee, is_active=True).first()
+        bio_records = {}
+        approved_leave_dates = set()
+        if bio_emp:
+            for b_att in BioAttendance.objects.filter(employee=bio_emp, date__range=(start_date, end_date)):
+                bio_records[b_att.date] = b_att
+            for l_req in LeaveRequest.objects.filter(
+                employee=bio_emp, status='APPROVED', start_date__lte=end_date, end_date__gte=start_date
+            ):
+                c = max(start_date, l_req.start_date)
+                e = min(end_date, l_req.end_date)
+                while c <= e:
+                    approved_leave_dates.add(c)
+                    c += timedelta(days=1)
+
+        missed_punch_dates = set()
+        if bio_emp:
+            cutoff_t, checkout_t = effective_shift_times(employee, getattr(user, 'company', None))
+            for d in full_day_dates:
+                if d in approved_leave_dates or d > today_local:
+                    continue
+                b = bio_records.get(d)
+                checkin_deadline = dj_tz.make_aware(datetime.combine(d, cutoff_t)) + timedelta(minutes=MISSED_CHECKIN_GRACE_MINUTES)
+                checkout_dt = datetime.combine(d, checkout_t)
+                if cutoff_t > checkout_t:
+                    checkout_dt += timedelta(days=1)
+                checkout_deadline = dj_tz.make_aware(checkout_dt) + timedelta(minutes=MISSED_CHECKOUT_GRACE_MINUTES)
+                if (not b or not b.check_in) and (d < today_local or now_local >= checkin_deadline):
+                    missed_punch_dates.add(d)
+                elif b and b.check_in and not b.check_out and now_local >= checkout_deadline:
+                    missed_punch_dates.add(d)
+
+        pool_eligible_full_dates = full_day_dates - missed_punch_dates
+        leave_status_by_date, half_day_status_by_date = allocate_weekoff_pool(
+            pool_eligible_full_dates, half_day_dates_filtered, pool_units=get_weekoff_pool_units(user)
+        )
+        for d in missed_punch_dates:
+            leave_status_by_date[d] = AttendanceStatus.leave
 
         records = []
         for day in range(first_active_date.day, total_days + 1):
@@ -291,13 +336,31 @@ def get_monthly_attendance(
     remaining_units = max(0, weekoff_pool_units - consumed_units)
 
     results = []
-    from datetime import datetime
+    from datetime import datetime, timedelta
+    from django.utils import timezone as dj_tz
+    now_local = dj_tz.localtime()
+    today_local = now_local.date()
+    company_obj = getattr(user, 'company', None)
+    try:
+        from attendance.secure_views import (
+            effective_shift_times,
+            MISSED_CHECKIN_GRACE_MINUTES,
+            MISSED_CHECKOUT_GRACE_MINUTES,
+        )
+        cutoff_t, checkout_t = effective_shift_times(employee, company_obj)
+    except Exception:
+        cutoff_t, checkout_t = None, None
+        MISSED_CHECKIN_GRACE_MINUTES = 10
+        MISSED_CHECKOUT_GRACE_MINUTES = 10
+
     for day in range(first_active_date.day, total_days + 1):
         d = date(year, month, day)
         saved = saved_records.get(d)
         bio = biometric_records.get(d)
         leave = approved_leaves.get(d)
         rec_id = saved.id if saved else None
+        missed_punch_type = None
+        missed_punch_reason = None
 
         # Determine effective status. The company's configured weekly off day
         # always wins, even over a previously saved record - this keeps the
@@ -325,18 +388,40 @@ def get_monthly_attendance(
                 else:
                     status = AttendanceStatus.leave
             rec_id = None
-        elif bio:
-            if bio.status == 'HALF_DAY':
-                status = AttendanceStatus.half_day
-            elif bio.status in ('PRESENT', 'LATE'):
-                status = AttendanceStatus.present
-            elif bio.status == 'ABSENT':
+        else:
+            # Check for missed punch-in or missed punch-out on active biometric employees
+            is_missed_punch = False
+            if bio_emp and getattr(bio_emp, 'is_active', True) and d <= today_local and cutoff_t is not None:
+                checkin_deadline = dj_tz.make_aware(datetime.combine(d, cutoff_t)) + timedelta(minutes=MISSED_CHECKIN_GRACE_MINUTES)
+                checkout_dt = datetime.combine(d, checkout_t)
+                if cutoff_t > checkout_t:
+                    checkout_dt += timedelta(days=1)
+                checkout_deadline = dj_tz.make_aware(checkout_dt) + timedelta(minutes=MISSED_CHECKOUT_GRACE_MINUTES)
+
+                if (not bio or not bio.check_in) and (d < today_local or now_local >= checkin_deadline):
+                    is_missed_punch = True
+                    missed_punch_type = 'missed_checkin'
+                    missed_punch_reason = 'Employee did not punch in on this date, so leave was consumed (salary deducted).'
+                elif bio and bio.check_in and not bio.check_out and now_local >= checkout_deadline:
+                    is_missed_punch = True
+                    missed_punch_type = 'missed_checkout'
+                    missed_punch_reason = 'Employee did not punch out on this date, so leave was consumed (salary deducted).'
+
+            if is_missed_punch:
                 status = AttendanceStatus.leave
+            elif bio:
+                if bio.status == 'HALF_DAY':
+                    status = AttendanceStatus.half_day
+                elif bio.status in ('PRESENT', 'LATE'):
+                    status = AttendanceStatus.present
+                elif bio.status == 'ABSENT':
+                    status = AttendanceStatus.leave
+                    missed_punch_type = 'missed_checkin'
+                    missed_punch_reason = 'Employee did not punch in on this date, so leave was consumed (salary deducted).'
+                else:
+                    status = AttendanceStatus.present
             else:
                 status = AttendanceStatus.present
-            rec_id = None
-        else:
-            status = AttendanceStatus.present
             rec_id = None
 
         # Compute duration and biometric formatting
@@ -380,6 +465,8 @@ def get_monthly_attendance(
             "biometric_status": bio.status if bio else None,
             "leave_type": leave.request_type if leave else None,
             "distance_meters": round(bio.distance_meters, 1) if (bio and bio.distance_meters is not None) else None,
+            "missed_punch_type": missed_punch_type,
+            "missed_punch_reason": missed_punch_reason,
         })
 
     return results

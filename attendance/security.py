@@ -323,3 +323,42 @@ def encode_photo(upload):
     if len(encodings) != 1:
         raise ValidationError('Unable to verify the face in this photo.')
     return [float(v) for v in encodings[0]]
+
+
+def _image_digest_and_thumb(upload):
+    upload.seek(0)
+    raw = upload.read()
+    upload.seek(0)
+    sha = hashlib.sha256(raw).hexdigest()
+    img = ImageOps.exif_transpose(Image.open(upload)).convert('L').resize((64, 64))
+    upload.seek(0)
+    return sha, img
+
+
+def verify_liveness_pair(face_upload, liveness_upload, primary_vector):
+    """Ensure a second live frame (captured during eye blink) differs from the
+    primary frame and belongs to the same person, blocking static photos."""
+    if not liveness_upload or liveness_upload.size > settings.MAX_UPLOAD_SIZE:
+        raise ValidationError('Liveness verification failed. Please blink your eyes naturally during the face scan.')
+
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise BiometricUnavailable() from exc
+
+    try:
+        face_sha, face_thumb = _image_digest_and_thumb(face_upload)
+        live_sha, live_thumb = _image_digest_and_thumb(liveness_upload)
+    except (OSError, ValueError) as exc:
+        raise ValidationError('Invalid liveness verification frame.') from exc
+
+    if face_sha == live_sha:
+        raise ValidationError('Liveness check failed: static photo detected. Please blink naturally.')
+
+    diff = float(np.mean(np.abs(np.asarray(face_thumb, dtype=np.float32) - np.asarray(live_thumb, dtype=np.float32))))
+    if diff < 1.2:
+        raise ValidationError('Liveness check failed: static photo detected. Please blink naturally.')
+
+    liveness_vector = encode_photo(liveness_upload)
+    if face_distance(primary_vector, liveness_vector) > 0.58:
+        raise PermissionDenied('Liveness verification failed: face mismatch between scan frames.')
