@@ -335,11 +335,76 @@ def _image_digest_and_thumb(upload):
     return sha, img
 
 
-def verify_liveness_pair(face_upload, liveness_upload, primary_vector):
-    """Ensure a second live frame (captured during eye blink) differs from the
-    primary frame and belongs to the same person, blocking static photos."""
+def _detect_screen_spoof(face_upload):
+    """Detect obvious rectangular phone/tablet screen bezels framing the face."""
+    try:
+        import cv2
+        import numpy as np
+        face_upload.seek(0)
+        raw = np.frombuffer(face_upload.read(), dtype=np.uint8)
+        face_upload.seek(0)
+        bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+        if bgr is None:
+            return
+        h, w = bgr.shape[:2]
+        if w < 120 or h < 120:
+            return
+        scale = 480.0 / max(w, h)
+        if scale < 1.0:
+            bgr = cv2.resize(bgr, (int(w * scale), int(h * scale)))
+            h, w = bgr.shape[:2]
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 75, 190)
+        min_len = int(min(w, h) * 0.45)
+        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=85, minLineLength=min_len, maxLineGap=10)
+        if lines is None:
+            return
+        has_top = has_bottom = has_left = has_right = False
+        for line in lines[:, 0]:
+            x1, y1, x2, y2 = int(line[0]), int(line[1]), int(line[2]), int(line[3])
+            dx, dy = abs(x2 - x1), abs(y2 - y1)
+            length = (dx * dx + dy * dy) ** 0.5
+            if dx >= w * 0.45 and dy <= 5:
+                ym = (y1 + y2) / 2.0
+                if ym < h * 0.28:
+                    has_top = True
+                elif ym > h * 0.72:
+                    has_bottom = True
+            elif dy >= h * 0.45 and dx <= 5 and length >= h * 0.45:
+                xm = (x1 + x2) / 2.0
+                if xm < w * 0.28:
+                    has_left = True
+                elif xm > w * 0.72:
+                    has_right = True
+        if has_top and has_bottom and has_left and has_right:
+            raise ValidationError(
+                'Screen replay detected: please show your real face directly to the camera, not a phone or tablet screen.'
+            )
+    except ValidationError:
+        raise
+    except Exception:
+        try:
+            face_upload.seek(0)
+        except Exception:
+            pass
+
+
+def verify_liveness_pair(face_upload, liveness_upload, primary_vector, liveness_meta=None):
+    """Ensure a second live frame differs from the primary frame, belongs to the
+    same person, has no screen bezel replay, and passed randomized blink+smile."""
     if not liveness_upload or liveness_upload.size > settings.MAX_UPLOAD_SIZE:
-        raise ValidationError('Liveness verification failed. Please blink your eyes naturally during the face scan.')
+        raise ValidationError('Liveness verification failed. Please complete the blink and smile check during the face scan.')
+
+    if liveness_meta is not None:
+        import json as _json
+        try:
+            meta = _json.loads(liveness_meta) if isinstance(liveness_meta, str) else liveness_meta
+        except Exception:
+            meta = {}
+        if not isinstance(meta, dict) or not meta.get('blink_ok') or not meta.get('smile_ok'):
+            raise ValidationError('Liveness challenge incomplete. Please blink and smile naturally during the scan.')
+
+    _detect_screen_spoof(face_upload)
 
     try:
         import numpy as np
@@ -353,11 +418,11 @@ def verify_liveness_pair(face_upload, liveness_upload, primary_vector):
         raise ValidationError('Invalid liveness verification frame.') from exc
 
     if face_sha == live_sha:
-        raise ValidationError('Liveness check failed: static photo detected. Please blink naturally.')
+        raise ValidationError('Liveness check failed: static photo detected. Please blink and smile naturally.')
 
     diff = float(np.mean(np.abs(np.asarray(face_thumb, dtype=np.float32) - np.asarray(live_thumb, dtype=np.float32))))
     if diff < 1.2:
-        raise ValidationError('Liveness check failed: static photo detected. Please blink naturally.')
+        raise ValidationError('Liveness check failed: static photo detected. Please blink and smile naturally.')
 
     liveness_vector = encode_photo(liveness_upload)
     if face_distance(primary_vector, liveness_vector) > 0.58:

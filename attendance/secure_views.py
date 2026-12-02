@@ -436,7 +436,7 @@ class EmployeeRegisterView(PublicView):
         face_upload = request.FILES.get('face_image')
         liveness_upload = request.FILES.get('liveness_image')
         vector = encode_photo(face_upload)
-        verify_liveness_pair(face_upload, liveness_upload, vector)
+        verify_liveness_pair(face_upload, liveness_upload, vector, liveness_meta=request.data.get('liveness_meta'))
         with transaction.atomic():
             if invitation:
                 try:
@@ -577,7 +577,7 @@ class MarkAttendanceView(EmployeeView):
         face_upload = request.FILES.get('face_image')
         liveness_upload = request.FILES.get('liveness_image')
         captured = encode_photo(face_upload)
-        verify_liveness_pair(face_upload, liveness_upload, captured)
+        verify_liveness_pair(face_upload, liveness_upload, captured, liveness_meta=request.data.get('liveness_meta'))
         parsed_stored = parse_face_vector(employee.face_encoding)
         if not parsed_stored or len(parsed_stored) != 128:
             raise PermissionDenied('No registered face photo found for your account. Please ask your administrator for a new invitation to enroll your face.')
@@ -605,6 +605,32 @@ class MarkAttendanceView(EmployeeView):
 
             if not record:
                 record = Attendance.objects.filter(employee=employee, date=today).first()
+
+            if not record or record.check_in is None:
+                shift_ended_without_checkin = (
+                    (checkout_boundary <= now.time() < time(14, 0))
+                    if is_night_shift
+                    else (now.time() >= checkout_boundary)
+                )
+                if shift_ended_without_checkin:
+                    if not record:
+                        Attendance.objects.get_or_create(
+                            employee=employee,
+                            date=today,
+                            defaults={
+                                'status': 'ABSENT',
+                                'punch_latitude': 0.0,
+                                'punch_longitude': 0.0,
+                                'distance_meters': 0.0,
+                            },
+                        )
+                    elif record.status != 'ABSENT':
+                        record.status = 'ABSENT'
+                        record.save(update_fields=['status', 'updated_at'])
+                    checkout_str = checkout_boundary.strftime('%I:%M %p').lstrip('0')
+                    raise ValidationError(
+                        f"You did not punch in before your shift end time ({checkout_str}) today, so today has been marked as Leave. You can punch in again tomorrow morning."
+                    )
 
             if record and record.check_in is not None:
                 if record.check_out:
