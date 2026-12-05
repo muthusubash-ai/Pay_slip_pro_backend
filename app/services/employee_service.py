@@ -238,8 +238,24 @@ def update_employee(
         except Employee.DoesNotExist:
             raise NotFoundError("Employee") from None
 
+        old_code = (employee.employee_code or "").strip()
+        old_email = (employee.email or "").strip().lower()
+
+        new_code = str(update_data.get("employee_code") or "").strip() if "employee_code" in update_data and update_data["employee_code"] else None
+        if new_code and new_code.lower() != old_code.lower():
+            existing_code_emp = Employee.objects.filter(
+                user=user, employee_code__iexact=new_code
+            ).exclude(pk=employee.pk).first()
+            if existing_code_emp:
+                raise ConflictError(
+                    f"Employee ID '{new_code}' is already assigned to {existing_code_emp.full_name}. "
+                    "Each employee must have a unique Employee ID."
+                )
+        if new_code is not None:
+            update_data["employee_code"] = new_code
+
         new_email = str(update_data.get("email") or "").strip().lower() if "email" in update_data and update_data["email"] else None
-        if new_email and new_email != (employee.email or "").strip().lower():
+        if new_email and new_email != old_email:
             existing_email_emp = Employee.objects.filter(user=user, email__iexact=new_email, is_active=True).exclude(pk=employee.pk).first()
             if existing_email_emp:
                 raise ConflictError(
@@ -275,16 +291,43 @@ def update_employee(
             setattr(employee, key, value)
         employee.save()
 
-        # Keep attendance account email in sync if present
-        if new_email:
-            try:
-                from attendance.models import Employee as AttendanceEmployee
-                att_account = AttendanceEmployee.objects.filter(payroll_employee=employee).first()
-                if att_account and att_account.email.lower() != new_email:
-                    att_account.email = new_email
-                    att_account.save(update_fields=['email'])
-            except Exception as e:
-                logger.warning("Could not sync attendance account email: %s", e)
+        # Keep biometric attendance account in sync (emp_id, email, name, designation, joining_date, FK link)
+        try:
+            from attendance.models import Employee as AttendanceEmployee
+            att_account = AttendanceEmployee.objects.filter(payroll_employee=employee).first()
+            if not att_account:
+                att_account = AttendanceEmployee.objects.filter(
+                    payroll_employee__isnull=True
+                ).filter(
+                    Q(emp_id__iexact=old_code, email__iexact=old_email)
+                    | Q(email__iexact=old_email)
+                ).first()
+            if att_account:
+                updated_fields = []
+                if att_account.payroll_employee_id != employee.pk:
+                    att_account.payroll_employee = employee
+                    updated_fields.append('payroll_employee')
+                if employee.employee_code and att_account.emp_id != employee.employee_code[:20]:
+                    att_account.emp_id = employee.employee_code[:20]
+                    updated_fields.append('emp_id')
+                normalized_curr_email = (employee.email or "").strip().lower()
+                if normalized_curr_email and (att_account.email or "").lower() != normalized_curr_email:
+                    att_account.email = normalized_curr_email
+                    updated_fields.append('email')
+                if employee.full_name and att_account.full_name != employee.full_name:
+                    att_account.full_name = employee.full_name
+                    updated_fields.append('full_name')
+                new_desig = employee.designation or 'Employee'
+                if att_account.designation != new_desig:
+                    att_account.designation = new_desig
+                    updated_fields.append('designation')
+                if employee.date_of_joining and att_account.joining_date != employee.date_of_joining:
+                    att_account.joining_date = employee.date_of_joining
+                    updated_fields.append('joining_date')
+                if updated_fields:
+                    att_account.save(update_fields=updated_fields)
+        except Exception as e:
+            logger.warning("Could not sync biometric attendance account: %s", e)
 
         if update_data.get("shift_start_time") or update_data.get("shift_end_time"):
             company = getattr(user, 'company', None)

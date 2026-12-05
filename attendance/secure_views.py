@@ -544,6 +544,53 @@ class UpdateProfileView(EmployeeView):
             return set_session(response, employee) if password else response
 
 
+def _permission_checkout_block_reason(permission_leave, now_time, checkout_boundary, is_night_shift, cutoff):
+    """Return a user-facing error message if now_time is outside the approved
+    permission [from_time, to_time] window, or None if check-out is allowed."""
+    from_t = getattr(permission_leave, 'from_time', None)
+    to_t = getattr(permission_leave, 'to_time', None)
+    if not from_t and not to_t:
+        return None
+
+    def shift_minutes(t):
+        mins = t.hour * 60 + t.minute
+        if is_night_shift and t < cutoff and t < time(14, 0):
+            mins += 24 * 60
+        return mins
+
+    now_mins = shift_minutes(now_time)
+    from_mins = shift_minutes(from_t) if from_t else None
+    to_mins = shift_minutes(to_t) if to_t else None
+
+    from_str = from_t.strftime('%I:%M %p').lstrip('0') if from_t else ''
+    to_str = to_t.strftime('%I:%M %p').lstrip('0') if to_t else ''
+    window_str = f'{from_str} – {to_str}' if (from_str and to_str) else (from_str or to_str)
+    checkout_str = checkout_boundary.strftime('%I:%M %p').lstrip('0')
+
+    if from_mins is not None and now_mins < from_mins:
+        return (
+            f'Your permission check-out time ({from_str}) has not been reached yet. '
+            f'Please wait until {from_str} (Approved permission: {window_str}).'
+        )
+    if to_mins is not None and now_mins > to_mins:
+        return (
+            f'Your approved permission window ({window_str}) has already ended. '
+            f'Your regular check-out time ({checkout_str}) has not been reached yet.'
+        )
+    return None
+
+
+def _has_shift_ended_for_record(record, now, checkout_boundary, cutoff, is_night_shift):
+    """Return True when `now` has reached/passed the employee's shift end time."""
+    end_date = (
+        record.date + timedelta(days=1)
+        if (is_night_shift and record.check_in and record.check_in >= cutoff)
+        else record.date
+    )
+    shift_end_dt = timezone.make_aware(datetime.combine(end_date, checkout_boundary))
+    return now >= shift_end_dt
+
+
 class MarkAttendanceView(EmployeeView):
     throttle_classes = [PhotoThrottle]
     def post(self, request):
@@ -592,10 +639,25 @@ class MarkAttendanceView(EmployeeView):
             raise ValidationError('Attendance cannot be marked before your joining date.')
         with transaction.atomic():
             Employee.objects.select_for_update().get(pk=employee.pk)
-            leave = LeaveRequest.objects.filter(employee=employee, status='APPROVED', start_date__lte=today, end_date__gte=today).first()
+            approved_leaves = list(
+                LeaveRequest.objects.filter(
+                    employee=employee, status='APPROVED', start_date__lte=today, end_date__gte=today
+                )
+            )
             cutoff, checkout_boundary = effective_shift_times(payroll, company)
 
             is_night_shift = cutoff > checkout_boundary
+            leave = None
+            if approved_leaves:
+                for candidate in approved_leaves:
+                    if candidate.request_type != 'PERMISSION':
+                        leave = candidate
+                        break
+                    if _permission_checkout_block_reason(candidate, now.time(), checkout_boundary, is_night_shift, cutoff) is None:
+                        leave = candidate
+                        break
+                if leave is None:
+                    leave = approved_leaves[0]
             record = None
             if is_night_shift and now.time() < time(14, 0):
                 yesterday = today - timedelta(days=1)
@@ -638,6 +700,12 @@ class MarkAttendanceView(EmployeeView):
 
                 delay_minutes = 0
                 if record.permission_out and not record.permission_in:
+                    if _has_shift_ended_for_record(record, now, checkout_boundary, cutoff, is_night_shift):
+                        checkout_str = checkout_boundary.strftime('%I:%M %p').lstrip('0')
+                        raise ValidationError(
+                            f'Your shift time ({checkout_str}) has already ended. '
+                            f'Permission return check-in is no longer allowed after shift end; please punch in on your next working day.'
+                        )
                     # This is the "I'm back" punch after a permission step-out, not a
                     # checkout - the day's record stays open for the real checkout later.
                     record.permission_in = now.time()
@@ -665,6 +733,19 @@ class MarkAttendanceView(EmployeeView):
                         raise ValidationError(
                             f'Your check-out time ({checkout_str}) has not been reached yet. Please wait until {checkout_str}, or if you want to check out early, please use the Permission section.'
                         )
+
+                    if is_early and permission_leave:
+                        if record.permission_out:
+                            checkout_str = checkout_boundary.strftime('%I:%M %p').lstrip('0')
+                            raise ValidationError(
+                                f'You have already used your approved permission break for today. '
+                                f'Your regular check-out time ({checkout_str}) has not been reached yet.'
+                            )
+                        block_reason = _permission_checkout_block_reason(
+                            permission_leave, now.time(), checkout_boundary, is_night_shift, cutoff
+                        )
+                        if block_reason:
+                            raise ValidationError(block_reason)
 
                     step_out = False
                     if is_early and permission_leave and not record.permission_out:
@@ -838,6 +919,9 @@ class SubmitLeaveRequestView(EmployeeView):
                     calc_hours = round((dt_to - dt_from).total_seconds() / 3600.0, 2)
                     if calc_hours > 0:
                         hours = calc_hours
+
+            if not parsed_from_time or not parsed_to_time:
+                raise ValidationError('Please select valid From Time and To Time for your Permission request.')
 
             if not math.isfinite(hours) or not 0 < hours <= 8:
                 raise ValidationError('Permission duration must be between 0 and 8 hours.')
@@ -1264,6 +1348,46 @@ class MissedCheckinsView(OwnerView):
         return Response({'missed_checkins': collect_and_notify_missed_checkins(request.user)})
 
 
+def _resolve_owner_target_user(request):
+    """Resolve the company owner User scoped by this OwnerView request (handling Platform Admin company_user_id)."""
+    from app.views import resolve_target_user
+    try:
+        return resolve_target_user(request)
+    except Exception:
+        return request.user
+
+
+def _get_or_create_att_employee(payroll):
+    """Find the Attendance Employee for a PayrollEmployee, linking or creating it if needed."""
+    att_emp = Employee.objects.filter(
+        Q(payroll_employee=payroll)
+        | Q(emp_id__iexact=payroll.employee_code, email__iexact=payroll.email)
+    ).first()
+    if not att_emp:
+        att_emp = Employee.objects.filter(
+            Q(payroll_employee__isnull=True)
+            & (Q(email__iexact=payroll.email) | Q(emp_id__iexact=payroll.employee_code))
+        ).first()
+    if att_emp:
+        if not att_emp.payroll_employee_id:
+            att_emp.payroll_employee = payroll
+            att_emp.save(update_fields=['payroll_employee'])
+        return att_emp
+    email_val = (payroll.email or f'{payroll.employee_code.lower()}@placeholder.local').strip().lower()
+    if Employee.objects.filter(email__iexact=email_val).exists():
+        raise ValidationError('Employee attendance profile email conflicts with another account.')
+    return Employee.objects.create(
+        payroll_employee=payroll,
+        emp_id=(payroll.employee_code or '')[:20],
+        full_name=payroll.full_name,
+        email=email_val,
+        designation=payroll.designation or 'Employee',
+        joining_date=payroll.date_of_joining,
+        phone_number=(payroll.phone or '')[:20] or None,
+        is_active=True,
+    )
+
+
 class UpdateAttendanceCheckinView(OwnerView):
     """Lets HR fill in or edit a check-in time an employee forgot to punch, correcting
     the record directly from the Attendance page."""
@@ -1280,33 +1404,40 @@ class UpdateAttendanceCheckinView(OwnerView):
         employee_id = request.data.get('employee_id')
 
         q = _owner_attendance_q(request)
+        target_user = _resolve_owner_target_user(request)
         with transaction.atomic():
             record = None
+            payroll = None
+            target_date = None
+            if date_str:
+                try:
+                    target_date = datetime.strptime(str(date_str).strip(), '%Y-%m-%d').date()
+                except ValueError as exc:
+                    raise ValidationError('Invalid date format (use YYYY-MM-DD).') from exc
+
+            if employee_id:
+                from app.models.employee import Employee as PayrollEmployee
+                payroll = PayrollEmployee.objects.filter(user=target_user, pk=employee_id).first()
+                if not payroll:
+                    raise PermissionDenied('Employee is unavailable.')
+
             if record_id:
                 try:
                     rec_pk = int(record_id)
-                    record = Attendance.objects.select_for_update().filter(q, pk=rec_pk).first()
+                    candidate = Attendance.objects.select_for_update().filter(q, pk=rec_pk).first()
+                    if candidate and (
+                        (not target_date or candidate.date == target_date)
+                        and (not payroll or (candidate.employee and candidate.employee.payroll_employee_id == payroll.pk))
+                    ):
+                        record = candidate
                 except (ValueError, TypeError):
                     pass
 
-            if not record and employee_id and date_str:
-                from app.models.employee import Employee as PayrollEmployee
-                payroll = PayrollEmployee.objects.filter(user=request.user, pk=employee_id).first()
-                if not payroll:
-                    raise PermissionDenied('Employee is unavailable.')
-                att_emp = Employee.objects.filter(
-                    Q(payroll_employee=payroll) | Q(emp_id__iexact=payroll.employee_code) | Q(email__iexact=payroll.email)
-                ).first()
-                if not att_emp:
-                    raise ValidationError('Employee portal profile not found.')
-                try:
-                    target_date = datetime.strptime(str(date_str).strip(), '%Y-%m-%d').date()
-                except ValueError:
-                    raise ValidationError('Invalid date format (use YYYY-MM-DD).')
-
+            if not record and payroll and target_date:
+                att_emp = _get_or_create_att_employee(payroll)
                 record = Attendance.objects.select_for_update().filter(employee=att_emp, date=target_date).first()
                 if not record:
-                    company = getattr(request.user, 'company', None)
+                    company = getattr(payroll.user, 'company', None)
                     cutoff, _ = effective_shift_times(payroll, company)
                     weekly_off_days = company.weekly_off_days if (company and company.weekly_off_days is not None) else [6]
                     is_week_off = target_date.weekday() in weekly_off_days
@@ -1321,6 +1452,12 @@ class UpdateAttendanceCheckinView(OwnerView):
                         punch_longitude=0.0,
                         distance_meters=0.0
                     )
+                    if not is_week_off:
+                        from app.models.attendance import Attendance as PayrollAttendance, AttendanceStatus
+                        saved_att = PayrollAttendance.objects.filter(employee=payroll, date=target_date).first()
+                        if saved_att and saved_att.status == AttendanceStatus.leave:
+                            saved_att.status = AttendanceStatus.permission if new_status == 'PERMISSION' else AttendanceStatus.present
+                            saved_att.save(update_fields=['status'])
                     return Response({
                         'detail': 'Check-in time recorded.',
                         'id': record.pk,
@@ -1352,6 +1489,13 @@ class UpdateAttendanceCheckinView(OwnerView):
             record.status = evaluate_attendance_status(new_checkin, leave, is_weekend=is_week_off, cutoff_time=cutoff)
             record.missed_checkin_notified_at = None
             record.save(update_fields=['check_in', 'status', 'missed_checkin_notified_at', 'updated_at'])
+
+            if payroll and not is_week_off:
+                from app.models.attendance import Attendance as PayrollAttendance, AttendanceStatus
+                saved_att = PayrollAttendance.objects.filter(employee=payroll, date=record.date).first()
+                if saved_att and saved_att.status == AttendanceStatus.leave:
+                    saved_att.status = AttendanceStatus.permission if record.status == 'PERMISSION' else AttendanceStatus.present
+                    saved_att.save(update_fields=['status'])
 
         return Response({
             'detail': 'Check-in time updated.',
@@ -1443,35 +1587,60 @@ class MissedCheckoutsView(OwnerView):
 
 
 class UpdateAttendanceCheckoutView(OwnerView):
-    """Lets HR fill in a check-out time an employee forgot to punch, correcting the
+    """Lets HR fill in or edit a check-out time an employee forgot to punch, correcting the
     record directly from the Attendance page."""
 
     def post(self, request):
-        try:
-            record_id = int(request.data.get('id', ''))
-        except (ValueError, TypeError) as exc:
-            raise ValidationError('Select a valid attendance record.') from exc
-
         checkout_str = str(request.data.get('check_out', '')).strip()
         match = re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', checkout_str)
         if not match:
             raise ValidationError('Enter the check-out time in HH:MM (24-hour) format.')
         new_checkout = time(int(checkout_str[:2]), int(checkout_str[3:]))
 
+        record_id = request.data.get('id')
+        date_str = request.data.get('date')
+        employee_id = request.data.get('employee_id')
+
         q = _owner_attendance_q(request)
+        target_user = _resolve_owner_target_user(request)
         with transaction.atomic():
-            # Postgres can't apply FOR UPDATE across the nullable payroll_employee
-            # join that q's scoping filter uses, so check ownership first (no lock),
-            # then lock by the bare pk only - same two-step pattern LeaveActionView
-            # already uses for this exact reason.
-            if not Attendance.objects.filter(q, pk=record_id).exists():
-                raise PermissionDenied('Attendance record is unavailable.')
-            # No select_related here: Postgres refuses FOR UPDATE across the nullable
-            # payroll_employee join that select_related('employee__payroll_employee')
-            # would pull in. employee/payroll are simple separate lookups below instead.
-            record = Attendance.objects.select_for_update().filter(pk=record_id).first()
+            record = None
+            payroll = None
+            target_date = None
+            if date_str:
+                try:
+                    target_date = datetime.strptime(str(date_str).strip(), '%Y-%m-%d').date()
+                except ValueError as exc:
+                    raise ValidationError('Invalid date format (use YYYY-MM-DD).') from exc
+
+            if employee_id:
+                from app.models.employee import Employee as PayrollEmployee
+                payroll = PayrollEmployee.objects.filter(user=target_user, pk=employee_id).first()
+                if not payroll:
+                    raise PermissionDenied('Employee is unavailable.')
+
+            if record_id:
+                try:
+                    rec_pk = int(record_id)
+                    if Attendance.objects.filter(q, pk=rec_pk).exists():
+                        candidate = Attendance.objects.select_for_update().filter(pk=rec_pk).first()
+                        if candidate and (
+                            (not target_date or candidate.date == target_date)
+                            and (not payroll or (candidate.employee and candidate.employee.payroll_employee_id == payroll.pk))
+                        ):
+                            record = candidate
+                except (ValueError, TypeError):
+                    pass
+
+            if not record and payroll and target_date:
+                att_emp = Employee.objects.filter(
+                    Q(payroll_employee=payroll) | Q(emp_id__iexact=payroll.employee_code) | Q(email__iexact=payroll.email)
+                ).first()
+                if att_emp:
+                    record = Attendance.objects.select_for_update().filter(employee=att_emp, date=target_date).first()
+
             if not record:
-                raise PermissionDenied('Attendance record is unavailable.')
+                raise ValidationError('Please set a Check-In time first before setting Check-Out time.')
             if not record.check_in:
                 raise ValidationError('This record has no check-in to pair a check-out with.')
 

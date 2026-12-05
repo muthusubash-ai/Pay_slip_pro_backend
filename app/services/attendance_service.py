@@ -1,5 +1,6 @@
 import calendar
 import logging
+from collections import Counter
 from datetime import date
 from django.db import transaction
 from django.db.models import F
@@ -171,7 +172,6 @@ def bulk_mark_leaves(
         from attendance.secure_views import (
             effective_shift_times,
             MISSED_CHECKIN_GRACE_MINUTES,
-            MISSED_CHECKOUT_GRACE_MINUTES,
         )
         from django.utils import timezone as dj_tz
         now_local = dj_tz.localtime()
@@ -194,19 +194,15 @@ def bulk_mark_leaves(
 
         missed_punch_dates = set()
         if bio_emp:
-            cutoff_t, checkout_t = effective_shift_times(employee, getattr(user, 'company', None))
+            cutoff_t, _ = effective_shift_times(employee, getattr(user, 'company', None))
             for d in full_day_dates:
                 if d in approved_leave_dates or d > today_local:
                     continue
                 b = bio_records.get(d)
                 checkin_deadline = dj_tz.make_aware(datetime.combine(d, cutoff_t)) + timedelta(minutes=MISSED_CHECKIN_GRACE_MINUTES)
-                checkout_dt = datetime.combine(d, checkout_t)
-                if cutoff_t > checkout_t:
-                    checkout_dt += timedelta(days=1)
-                checkout_deadline = dj_tz.make_aware(checkout_dt) + timedelta(minutes=MISSED_CHECKOUT_GRACE_MINUTES)
-                if (not b or not b.check_in) and (d < today_local or now_local >= checkin_deadline):
-                    missed_punch_dates.add(d)
-                elif b and b.check_in and not b.check_out and now_local >= checkout_deadline:
+                # Only treat as unpaid missed-punch leave when BOTH punch-in and punch-out are missing.
+                # Missing only punch-out triggers the reminder email without forcing a leave deduction.
+                if (not b or (not b.check_in and not b.check_out)) and (d < today_local or now_local >= checkin_deadline):
                     missed_punch_dates.add(d)
 
         pool_eligible_full_dates = full_day_dates - missed_punch_dates
@@ -277,20 +273,21 @@ def bulk_mark_leaves(
 
 
 def get_monthly_attendance(
-    db, user: User, employee_id: int, month: int, year: int
+    db, user: User, employee_id: int, month: int, year: int, employee: Employee | None = None
 ) -> list[dict]:
     """Get all attendance records for an employee in a month, enriched with Biometric punches & working hours."""
-    try:
-        employee = Employee.objects.get(id=employee_id, user=user)
-    except Employee.DoesNotExist:
-        raise NotFoundError("Employee")
+    if employee is None:
+        try:
+            employee = Employee.objects.get(id=employee_id, user=user)
+        except Employee.DoesNotExist:
+            raise NotFoundError("Employee")
     total_days = calendar.monthrange(year, month)[1]
     start_date = date(year, month, 1)
     end_date = date(year, month, total_days)
-    if end_date < employee.date_of_joining:
+    if employee.date_of_joining and end_date < employee.date_of_joining:
         return []
 
-    first_active_date = max(start_date, employee.date_of_joining)
+    first_active_date = max(start_date, employee.date_of_joining) if employee.date_of_joining else start_date
     weekly_off_weekdays = get_weekly_off_weekdays(user)
 
     # 1. Fetch saved Pay Slip Pro attendance records
@@ -308,6 +305,11 @@ def get_monthly_attendance(
     try:
         from attendance.models import Employee as BioEmployee, Attendance as BioAttendance, LeaveRequest
         bio_emp = BioEmployee.objects.filter(payroll_employee=employee).first()
+        if not bio_emp:
+            bio_emp = BioEmployee.objects.filter(
+                emp_id__iexact=employee.employee_code,
+                email__iexact=employee.email,
+            ).first()
 
         if bio_emp:
             for b_att in BioAttendance.objects.filter(employee=bio_emp, date__gte=start_date, date__lte=end_date):
@@ -389,7 +391,7 @@ def get_monthly_attendance(
                     status = AttendanceStatus.leave
             rec_id = None
         else:
-            # Check for missed punch-in or missed punch-out on active biometric employees
+            # Check for missed punch-in (leave) or missed punch-out (badge/email alert only) on active biometric employees
             is_missed_punch = False
             if bio_emp and getattr(bio_emp, 'is_active', True) and d <= today_local and cutoff_t is not None:
                 checkin_deadline = dj_tz.make_aware(datetime.combine(d, cutoff_t)) + timedelta(minutes=MISSED_CHECKIN_GRACE_MINUTES)
@@ -398,20 +400,22 @@ def get_monthly_attendance(
                     checkout_dt += timedelta(days=1)
                 checkout_deadline = dj_tz.make_aware(checkout_dt) + timedelta(minutes=MISSED_CHECKOUT_GRACE_MINUTES)
 
-                if (not bio or not bio.check_in) and (d < today_local or now_local >= checkin_deadline):
+                if (not bio or (not bio.check_in and not bio.check_out)) and (d < today_local or now_local >= checkin_deadline):
                     is_missed_punch = True
                     missed_punch_type = 'missed_checkin'
-                    missed_punch_reason = 'Employee did not punch in on this date, so leave was consumed (salary deducted).'
+                    missed_punch_reason = 'Employee did not punch in or punch out on this date, so leave was consumed (salary deducted).'
                 elif bio and bio.check_in and not bio.check_out and now_local >= checkout_deadline:
-                    is_missed_punch = True
+                    # Keep missed_checkout flag for HR/UI awareness & email reminders, without converting Present to Leave
                     missed_punch_type = 'missed_checkout'
-                    missed_punch_reason = 'Employee did not punch out on this date, so leave was consumed (salary deducted).'
+                    missed_punch_reason = 'Employee punched in but did not punch out on this date (reminder email sent; not marked as leave).'
 
             if is_missed_punch:
                 status = AttendanceStatus.leave
             elif bio:
                 if bio.status == 'HALF_DAY':
                     status = AttendanceStatus.half_day
+                elif bio.status == 'PERMISSION':
+                    status = AttendanceStatus.permission
                 elif bio.status in ('PRESENT', 'LATE'):
                     status = AttendanceStatus.present
                 elif bio.status == 'ABSENT':
@@ -646,12 +650,15 @@ def get_all_employees_leave_summary(
     for emp in employees:
         first_active_date = max(start_date, emp.date_of_joining) if emp.date_of_joining else start_date
         active_days = (end_date - first_active_date).days + 1
-        leave_days = get_leave_count(None, user, emp.id, month, year)
-        half_day_days = get_half_day_count(None, user, emp.id, month, year)
-        permission_days = get_permission_count(None, user, emp.id, month, year)
-        weekoff_days = get_weekoff_count(None, user, emp.id, month, year)
-        weekoff_halfday_days = get_weekoff_halfday_count(None, user, emp.id, month, year)
-        company_week_off_days = get_company_week_off_count(None, user, emp.id, month, year)
+        monthly_rows = get_monthly_attendance(None, user, emp.id, month, year, employee=emp)
+        status_counts = Counter(row["status"] for row in monthly_rows)
+        leave_days = status_counts[AttendanceStatus.leave]
+        half_day_days = status_counts[AttendanceStatus.half_day]
+        permission_days = status_counts[AttendanceStatus.permission]
+        weekoff_days = status_counts[AttendanceStatus.weekoff]
+        weekoff_halfday_days = status_counts[AttendanceStatus.weekoff_halfday]
+        company_week_off_days = status_counts[AttendanceStatus.company_week_off]
+        present_days = status_counts[AttendanceStatus.present]
 
         excess_permissions = max(0, permission_days - permission_allowance)
         effective_leave_days = (
@@ -691,7 +698,7 @@ def get_all_employees_leave_summary(
             "month": month,
             "year": year,
             "total_days": active_days,
-            "present_days": active_days - leave_days - half_day_days - permission_days - weekoff_days - weekoff_halfday_days - company_week_off_days,
+            "present_days": present_days,
             "weekoff_days": weekoff_days,
             "weekoff_halfday_days": weekoff_halfday_days,
             "company_week_off_days": company_week_off_days,

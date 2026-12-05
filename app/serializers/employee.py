@@ -4,6 +4,24 @@ from app.models.employee import Employee
 
 
 def _validate_employee_fields(data: dict, user=None, instance=None):
+    if "employee_code" in data:
+        code_val = str(data["employee_code"] or "").strip()
+        if not code_val:
+            raise serializers.ValidationError({"employee_code": "Employee ID / Code is required."})
+        if len(code_val) > 20:
+            raise serializers.ValidationError({"employee_code": "Employee ID / Code must be at most 20 characters."})
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", code_val):
+            raise serializers.ValidationError({"employee_code": "Employee ID / Code can contain only letters, numbers, hyphens, and underscores."})
+        if user:
+            code_qs = Employee.objects.filter(user=user, employee_code__iexact=code_val)
+            if instance:
+                code_qs = code_qs.exclude(pk=instance.pk)
+            conflict_code_emp = code_qs.first()
+            if conflict_code_emp:
+                raise serializers.ValidationError({
+                    "employee_code": f"Employee ID '{code_val}' is already assigned to {conflict_code_emp.full_name}. Each employee must have a unique Employee ID."
+                })
+        data["employee_code"] = code_val
     if "full_name" in data and data["full_name"]:
         val = str(data["full_name"]).strip()
         if not re.match(r"^[a-zA-Z\s.'-]+$", val):
@@ -32,6 +50,13 @@ def _validate_employee_fields(data: dict, user=None, instance=None):
             att_emp = AttendanceEmployee.objects.filter(email__iexact=email_val, is_active=True).first()
             if att_emp:
                 current_code = data.get("employee_code") or (instance.employee_code if instance else None)
+                prev_code = instance.employee_code if instance else None
+                matches_same_unlinked = (
+                    att_emp.payroll_employee_id is None
+                    and prev_code
+                    and att_emp.emp_id
+                    and att_emp.emp_id.lower() == str(prev_code).lower()
+                )
                 if att_emp.payroll_employee_id and instance and att_emp.payroll_employee_id != instance.pk:
                     raise serializers.ValidationError({
                         "email": f"This email is already assigned to another attendance account ({att_emp.emp_id} - {att_emp.full_name}). Each employee must have a unique email address."
@@ -40,7 +65,7 @@ def _validate_employee_fields(data: dict, user=None, instance=None):
                     raise serializers.ValidationError({
                         "email": f"This email is already assigned to another attendance account ({att_emp.emp_id} - {att_emp.full_name}). Each employee must have a unique email address."
                     })
-                elif current_code and att_emp.emp_id and att_emp.emp_id.lower() != str(current_code).lower():
+                elif not matches_same_unlinked and current_code and att_emp.emp_id and att_emp.emp_id.lower() != str(current_code).lower():
                     raise serializers.ValidationError({
                         "email": f"This email is already assigned to another attendance account ({att_emp.emp_id} - {att_emp.full_name}). Each employee must have a unique email address."
                     })
@@ -107,6 +132,7 @@ class EmployeeUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Employee
         fields = [
+            "employee_code",
             "full_name",
             "email",
             "phone",
@@ -135,6 +161,7 @@ class EmployeeUpdateSerializer(serializers.ModelSerializer):
             for field in fields
         }
         extra_kwargs["date_of_joining"] = {"required": False, "allow_null": False}
+        extra_kwargs["employee_code"] = {"required": False, "allow_null": False}
 
     def validate(self, attrs):
         request = self.context.get("request")
