@@ -1,10 +1,14 @@
 import hashlib
+import logging
 import os
 import secrets
 import sys
+import threading
 import types
 import warnings
 from datetime import timedelta
+
+_logger = logging.getLogger(__name__)
 
 # Modern setuptools no longer ships pkg_resources, which face_recognition_models
 # needs to locate its bundled .dat model weights. This shim ensures face-recognition
@@ -335,8 +339,115 @@ def _image_digest_and_thumb(upload):
     return sha, img
 
 
+_ANTISPOOF_LOCK = threading.Lock()
+_ANTISPOOF_NETS = None
+
+
+def _get_antispoof_nets():
+    """Lazily load MiniFASNetV2 (scale=2.7) and MiniFASNetV1SE (scale=4.0) ONNX models via cv2.dnn."""
+    global _ANTISPOOF_NETS
+    if _ANTISPOOF_NETS is not None:
+        return _ANTISPOOF_NETS
+    try:
+        import cv2
+        base_dir = os.path.join(os.path.dirname(__file__), 'anti_spoof_models')
+        specs = [
+            ('MiniFASNetV2.onnx', 2.7),
+            ('MiniFASNetV1SE.onnx', 4.0),
+        ]
+        loaded = []
+        for fname, scale in specs:
+            fpath = os.path.join(base_dir, fname)
+            if os.path.exists(fpath):
+                loaded.append((cv2.dnn.readNetFromONNX(fpath), scale))
+        _ANTISPOOF_NETS = loaded
+    except Exception:
+        _ANTISPOOF_NETS = []
+    return _ANTISPOOF_NETS
+
+
+def _softmax_probs(logits):
+    import numpy as np
+    shifted = logits - np.max(logits, axis=1, keepdims=True)
+    exp_x = np.exp(shifted)
+    return exp_x / np.sum(exp_x, axis=1, keepdims=True)
+
+
+def _check_minifasnet_liveness(bgr):
+    """Run MiniFASNetV2 + MiniFASNetV1SE ONNX anti-spoofing ensemble on a BGR frame."""
+    nets = _get_antispoof_nets()
+    if not nets:
+        return
+    try:
+        import cv2
+        import face_recognition
+        import numpy as np
+
+        h, w = bgr.shape[:2]
+        scale_resize = 640.0 / max(w, h)
+        if scale_resize < 1.0:
+            bgr = cv2.resize(bgr, (int(w * scale_resize), int(h * scale_resize)))
+        src_h, src_w = bgr.shape[:2]
+
+        rgb = bgr[:, :, ::-1]
+        locs = face_recognition.face_locations(rgb, number_of_times_to_upsample=0, model='hog')
+        if not locs:
+            locs = face_recognition.face_locations(rgb, number_of_times_to_upsample=1, model='hog')
+        if not locs:
+            return
+
+        # Use the primary (largest) detected face
+        top, right, bottom, left = max(locs, key=lambda loc: (loc[2] - loc[0]) * (loc[1] - loc[3]))
+        box_w = max(1, right - left)
+        box_h = max(1, bottom - top)
+        cx = left + box_w / 2.0
+        cy = top + box_h / 2.0
+
+        prob_sum = None
+        for net, crop_scale in nets:
+            s = min((src_h - 1) / box_h, (src_w - 1) / box_w, crop_scale)
+            new_w = box_w * s
+            new_h = box_h * s
+            x1 = max(0, int(cx - new_w / 2.0))
+            y1 = max(0, int(cy - new_h / 2.0))
+            x2 = min(src_w - 1, int(cx + new_w / 2.0))
+            y2 = min(src_h - 1, int(cy + new_h / 2.0))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            crop = cv2.resize(bgr[y1:y2 + 1, x1:x2 + 1], (80, 80))
+            blob = np.expand_dims(np.transpose(crop.astype(np.float32), (2, 0, 1)), axis=0)
+            net.setInput(blob)
+            logits = net.forward()
+            probs = _softmax_probs(logits)
+            prob_sum = probs if prob_sum is None else (prob_sum + probs)
+
+        if prob_sum is not None:
+            avg_probs = prob_sum / float(len(nets))
+            label_idx = int(np.argmax(avg_probs))
+            real_score = float(avg_probs[0, 1])
+            _logger.info(
+                "MiniFASNet liveness score: label=%s real_score=%.4f probs=%s",
+                label_idx,
+                real_score,
+                [round(float(x), 4) for x in avg_probs[0]],
+            )
+            if label_idx != 1 and real_score < 0.25:
+                _logger.warning(
+                    "MiniFASNet spoof rejected: label=%s real_score=%.4f",
+                    label_idx,
+                    real_score,
+                )
+                raise ValidationError(
+                    'Spoof detected: printed photos and mobile/tablet screens are not allowed. Please show your real live face directly to the camera.'
+                )
+    except ValidationError:
+        raise
+    except Exception as exc:
+        _logger.warning("MiniFASNet liveness check skipped due to error: %s", exc)
+
+
 def _detect_screen_spoof(face_upload):
-    """Detect obvious rectangular phone/tablet screen bezels framing the face."""
+    """Run MiniFASNet AI anti-spoof ensemble + rectangular screen bezel detection."""
     try:
         import cv2
         import numpy as np
@@ -346,6 +457,12 @@ def _detect_screen_spoof(face_upload):
         bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
         if bgr is None:
             return
+
+        # 1. MiniFASNetV2 + MiniFASNetV1SE neural anti-spoofing check
+        with _ANTISPOOF_LOCK:
+            _check_minifasnet_liveness(bgr)
+
+        # 2. Rectangular phone/tablet screen bezel border check
         h, w = bgr.shape[:2]
         if w < 120 or h < 120:
             return
@@ -377,6 +494,7 @@ def _detect_screen_spoof(face_upload):
                 elif xm > w * 0.72:
                     has_right = True
         if has_top and has_bottom and has_left and has_right:
+            _logger.warning("Screen bezel spoof rejected")
             raise ValidationError(
                 'Screen replay detected: please show your real face directly to the camera, not a phone or tablet screen.'
             )
@@ -391,9 +509,9 @@ def _detect_screen_spoof(face_upload):
 
 def verify_liveness_pair(face_upload, liveness_upload, primary_vector, liveness_meta=None):
     """Ensure a second live frame differs from the primary frame, belongs to the
-    same person, has no screen bezel replay, and passed randomized blink+smile."""
+    same person, passes MiniFASNet AI anti-spoof + screen bezel checks, and passed blink."""
     if not liveness_upload or liveness_upload.size > settings.MAX_UPLOAD_SIZE:
-        raise ValidationError('Liveness verification failed. Please complete the blink and smile check during the face scan.')
+        raise ValidationError('Liveness verification failed. Please blink your eyes naturally during the face scan.')
 
     if liveness_meta is not None:
         import json as _json
@@ -401,8 +519,8 @@ def verify_liveness_pair(face_upload, liveness_upload, primary_vector, liveness_
             meta = _json.loads(liveness_meta) if isinstance(liveness_meta, str) else liveness_meta
         except Exception:
             meta = {}
-        if not isinstance(meta, dict) or not meta.get('blink_ok') or not meta.get('smile_ok'):
-            raise ValidationError('Liveness challenge incomplete. Please blink and smile naturally during the scan.')
+        if not isinstance(meta, dict) or not meta.get('blink_ok'):
+            raise ValidationError('Liveness check incomplete. Please blink your eyes once naturally during the scan.')
 
     _detect_screen_spoof(face_upload)
 
@@ -418,11 +536,11 @@ def verify_liveness_pair(face_upload, liveness_upload, primary_vector, liveness_
         raise ValidationError('Invalid liveness verification frame.') from exc
 
     if face_sha == live_sha:
-        raise ValidationError('Liveness check failed: static photo detected. Please blink and smile naturally.')
+        raise ValidationError('Liveness check failed: static photo detected. Please blink naturally.')
 
     diff = float(np.mean(np.abs(np.asarray(face_thumb, dtype=np.float32) - np.asarray(live_thumb, dtype=np.float32))))
     if diff < 1.2:
-        raise ValidationError('Liveness check failed: static photo detected. Please blink and smile naturally.')
+        raise ValidationError('Liveness check failed: static photo detected. Please blink naturally.')
 
     liveness_vector = encode_photo(liveness_upload)
     if face_distance(primary_vector, liveness_vector) > 0.58:

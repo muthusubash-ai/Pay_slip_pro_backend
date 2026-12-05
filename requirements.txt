@@ -24,3 +24,4 @@ dlib-bin>=20.0; sys_platform == 'win32'
 dlib>=19.24.0; sys_platform != 'win32'
 face_recognition_models>=0.3.0
 face_recognition>=1.2.3
+opencv-python-headless>=4.8.0
